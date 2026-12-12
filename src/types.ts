@@ -1,3 +1,5 @@
+import type { PageReadOutcome, SearchFusionReadPagesConfig } from "./page-reader.js";
+
 export type SearchFusionModeMap = Record<string, string[]>;
 
 /**
@@ -23,14 +25,72 @@ export type SearchFusionRetryConfig = {
   maxBackoffMs?: number;
 };
 
+export type ScoreCalibrationStrategy = "minmax" | "rank" | "fixed" | "none";
+
+export type ScoreCalibrationPoint = {
+  input: number;
+  output: number;
+};
+
+export type SearchFusionScoreCalibrationConfig = {
+  /**
+   * `minmax` scales the provider's native scores within each result set,
+   * `rank` uses `1 / rawRank`, `fixed` applies `curve`, and `none` passes
+   * native scores through uncalibrated (clamped to [0, 1]).
+   *
+   * Defaults to `minmax`, or `fixed` when a curve is supplied without an
+   * explicit strategy.
+   */
+  strategy?: ScoreCalibrationStrategy;
+  /**
+   * Piecewise-linear native-score mapping for the `fixed` strategy. Inputs
+   * must be strictly increasing and outputs must be non-decreasing in [0, 1].
+   */
+  curve?: ScoreCalibrationPoint[];
+};
+
 export type SearchFusionProviderConfig = {
   retry?: SearchFusionRetryConfig;
   timeoutMs?: number;
+  /**
+   * Maximum results this provider may be asked for. Defaults to the verified
+   * native maximum of the delegated OpenClaw adapter and cannot raise it.
+   */
+  maxResults?: number;
+  /** Legacy default count used when a request does not provide `count`. */
   count?: number;
   weight?: number;
+  scoreCalibration?: SearchFusionScoreCalibrationConfig;
 };
 
 export type SourceTierMode = "off" | "balanced" | "strict";
+
+/**
+ * `score` keeps the calibrated merged-score ranking (`merged-score-v1`).
+ * `rrf` ranks by weighted reciprocal-rank fusion (`rrf-v1`): each provider adds
+ * `weight / (rrfK + rank)` for its best rank of the merged URL, so agreement
+ * between providers lifts a result without trusting any provider's native scale.
+ */
+export type SearchFusionRankingStrategy = "score" | "rrf";
+
+export type FusionRankingStrategy = "merged-score-v1" | "rrf-v1";
+
+/**
+ * Cross-call provider health. A provider that keeps failing is skipped for a
+ * cooling-off window so one dead source cannot add latency to every search.
+ */
+export type SearchFusionCircuitBreakerConfig = {
+  /** Defaults to true. */
+  enabled?: boolean;
+  /** Consecutive hard failures (auth, billing, plan, connection refused) that open the circuit. Default 1. */
+  hardFailureThreshold?: number;
+  /** Consecutive failures of any other kind (timeouts, 5xx) that open the circuit. Default 3. */
+  failureThreshold?: number;
+  /** First open window. Doubles on every re-open up to `maxCooldownMs`. Default 300000. */
+  cooldownMs?: number;
+  /** Default 3600000. */
+  maxCooldownMs?: number;
+};
 
 export type SearchFusionConfig = {
   defaultMode?: string;
@@ -65,11 +125,30 @@ export type SearchFusionConfig = {
   includeRawPayloads?: boolean;
   includeDiscarded?: boolean;
   maxSnippetLength?: number;
+  /**
+   * Enables conservative URL and same-host normalized-title deduplication.
+   * Defaults to true. When false, the legacy exact canonical-URL merge remains.
+   */
+  fuzzyDedupe?: boolean;
+  /**
+   * Additional tracking parameter names or prefix patterns (ending in `*`).
+   * Used with the default tracking list unless `trackingParamMode` is
+   * `"override"`.
+   */
+  trackingParams?: string[];
+  trackingParamMode?: "extend" | "override";
   /** Cap for provider answer digests (`answers[].fullContent`). Defaults to max(2000, maxSnippetLength). */
   maxAnswerLength?: number;
   retry?: SearchFusionRetryConfig;
   providerConfig?: Record<string, SearchFusionProviderConfig>;
   providerRetries?: Record<string, SearchFusionRetryConfig>;
+  /** Defaults to `score`. */
+  rankingStrategy?: SearchFusionRankingStrategy;
+  /** RRF damping constant. Defaults to 60. */
+  rrfK?: number;
+  circuitBreaker?: SearchFusionCircuitBreakerConfig;
+  /** Read the top merged pages and attach query-relevant passages. Off by default. */
+  readPages?: SearchFusionReadPagesConfig;
 };
 
 export type ProviderSelectionRequest = {
@@ -213,6 +292,7 @@ export type ProviderRunResult = {
   configured: boolean;
   ok: boolean;
   tookMs: number;
+  /** Transport result items encountered before missing-URL discards. */
   rawCount: number;
   attempts: number;
   rawPayload?: Record<string, unknown>;
@@ -236,17 +316,22 @@ export type SearchResultRanking = {
 export type FusionScoreBreakdown = {
   bestVariantScore: number;
   corroborationBonus: number;
+  /** Retained for payload compatibility; rank is now an explicit tie-breaker. */
   bestRankBonus: number;
   tierAdjustment: number;
   flagPenalty: number;
+  /** Present only for `rrf-v1`: sum of weight / (rrfK + rank), scaled so a lone rank-1 hit at weight 1 is 1. */
+  rrfScore?: number;
   finalScore: number;
 };
 
 export type FusionRankingExplanation = {
-  strategy: "merged-score-v1";
+  strategy: FusionRankingStrategy;
   rank: number;
   scoreBreakdown: FusionScoreBreakdown;
   tieBreakers: {
+    providerPriority?: number;
+    priorityProvider?: string;
     bestSourceTier: SearchResultSourceTier;
     bestRank: number;
     providerCount: number;
@@ -266,11 +351,12 @@ export type FusionDroppedResult = {
 };
 
 export type FusionRankingMeta = {
-  strategy: "merged-score-v1";
+  strategy: FusionRankingStrategy;
   sortOrder: string[];
   consideredCount: number;
   returnedCount: number;
   droppedCount: number;
+  /** Detailed records are omitted from bounded output unless raw audit output is enabled. */
   dropped: FusionDroppedResult[];
 };
 
@@ -281,13 +367,17 @@ export type FusionMergedResult = {
   snippet?: string;
   truncated?: true;
   siteName?: string;
+  /** Query-relevant passages read from the page itself (readPages). Untrusted web content. */
+  passages?: string[];
   providers: string[];
   providerCount: number;
   score: number;
   bestRank: number;
   bestSourceTier: SearchResultSourceTier;
   flags: SearchResultFlag[];
+  /** One entry per provider by default; complete duplicate evidence in raw audit output. */
   rankings: SearchResultRanking[];
+  /** One entry per provider by default; complete duplicate evidence in raw audit output. */
   variants: NormalizedSearchResult[];
   ranking: FusionRankingExplanation;
 };
@@ -404,6 +494,8 @@ export type FusionSearchPayload = {
   discardedResults: DiscardedSearchResult[];
   answers: ProviderAnswerDigest[];
   results: FusionMergedResult[];
+  /** Present when readPages is enabled: one entry per page attempted. */
+  pageReads?: PageReadOutcome[];
   ranking: FusionRankingMeta;
   evidenceTable: FusionEvidenceTable;
   output: {

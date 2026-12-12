@@ -1,11 +1,13 @@
 import { getRuntimeConfigSnapshot } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { coerceSecretRef } from "openclaw/plugin-sdk/secret-input";
 import { discoverProviders, resolveSelectedProviders } from "./provider-discovery.js";
+import { readTopPages, resolveReadPagesConfig } from "./page-reader.js";
 import { KNOWN_PROVIDERS } from "./provider-catalog.js";
-import { DEFAULT_MAX_ANSWER_LENGTH, MAX_ANSWER_LENGTH_LIMIT, normalizeProviderPayload, } from "./result-normalizer.js";
+import { applySearchResultQuality, calibrateProviderScores, DEFAULT_MAX_ANSWER_LENGTH, MAX_ANSWER_LENGTH_LIMIT, normalizeProviderPayload, validateScoreCalibrationConfig, } from "./result-normalizer.js";
 import { compareSourceTierDesc, coerceSourceTierMode, pageFlagTierCap, pickHigherSourceTier, pickLowerSourceTier, sourceTierMergedAdjustment, } from "./source-tier.js";
-import { canonicalizeUrl, sanitizeErrorText } from "./text.js";
-const DEFAULT_COUNT_PER_PROVIDER = 5;
+import { analyzeFuzzyUrl, canonicalizeUrl, sanitizeErrorText, normalizeTitle, } from "./text.js";
+const DEFAULT_UNKNOWN_PROVIDER_COUNT = 5;
+const DEFAULT_GENERIC_PROVIDER_MAX_RESULTS = 10;
 const DEFAULT_MAX_MERGED_RESULTS = 10;
 const DEFAULT_PROVIDER_TIMEOUT_MS = 15000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 30000;
@@ -14,6 +16,8 @@ const DEFAULT_RETRY_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_BACKOFF_MS = 750;
 const DEFAULT_RETRY_BACKOFF_MULTIPLIER = 2;
 const DEFAULT_RETRY_MAX_BACKOFF_MS = 5000;
+const DEFAULT_RATE_LIMIT_BACKOFF_MS = 2000;
+const MAX_RATE_LIMIT_WAIT_MS = 60 * 60 * 1000;
 const DEFAULT_PROVIDER_WEIGHT = 1;
 const MIN_PROVIDER_WEIGHT = 0.1;
 const MAX_PROVIDER_WEIGHT = 5;
@@ -27,7 +31,225 @@ const MERGED_RANKING_STRATEGY = "merged-score-v1";
  * ordering among its own top five.
  */
 const CORROBORATION_BONUS_PER_PROVIDER = 0.3;
-const MERGED_SORT_ORDER = ["score:desc", "bestRank:asc", "providerCount:desc", "title:asc"];
+const MERGED_SORT_ORDER = [
+    "score:desc",
+    "providerPriority:asc",
+    "bestRank:asc",
+];
+const RRF_RANKING_STRATEGY = "rrf-v1";
+const DEFAULT_RRF_K = 60;
+const DEFAULT_CIRCUIT_HARD_FAILURE_THRESHOLD = 1;
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3;
+const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_CIRCUIT_MAX_COOLDOWN_MS = 60 * 60 * 1000;
+const DEFAULT_RANKING_OPTIONS = {
+    strategy: MERGED_RANKING_STRATEGY,
+    rrfK: DEFAULT_RRF_K,
+    weights: new Map(),
+};
+// Failures that will not heal by retrying the same call: credentials, billing,
+// plan entitlement, or an endpoint that is not listening. They skip in-call
+// retries and open the provider circuit on the first occurrence by default.
+const HARD_FAILURE_PATTERNS = [
+    /\b401\b/,
+    /\b402\b/,
+    /\b403\b/,
+    /unauthori[sz]ed/i,
+    /forbidden/i,
+    /invalid api key/i,
+    /missing api key/i,
+    /api key (?:is )?(?:missing|invalid|required)/i,
+    /credential/i,
+    /insufficient (?:balance|credit|credits|funds|quota)/i,
+    /payment required/i,
+    /billing/i,
+    /model_not_found/i,
+    /\bno [\w-]+ plan\b/i,
+    /not (?:included|available) (?:in|on|with) (?:your|the|this) (?:plan|subscription)/i,
+    /ECONNREFUSED/,
+    /ENOTFOUND/,
+    /EHOSTUNREACH/,
+    /EAI_AGAIN/,
+];
+export function isHardProviderFailure(message) {
+    if (!message)
+        return false;
+    return HARD_FAILURE_PATTERNS.some((pattern) => pattern.test(message));
+}
+// Process-wide on purpose: health must survive across tool calls so a dead
+// source is skipped instead of costing its timeout and retries on every search.
+const providerHealth = new Map();
+export function resetProviderHealthForTests() {
+    providerHealth.clear();
+}
+export function getProviderHealthSnapshot(nowMs = Date.now()) {
+    return Object.fromEntries([...providerHealth.entries()].map(([providerId, health]) => [
+        providerId,
+        {
+            consecutiveFailures: health.consecutiveFailures,
+            open: health.openUntilMs > nowMs,
+            openForMs: Math.max(0, health.openUntilMs - nowMs),
+            openCount: health.openCount,
+            ...(health.lastError ? { lastError: health.lastError } : {}),
+        },
+    ]));
+}
+function resolveCircuitBreaker(config) {
+    const raw = config.circuitBreaker ?? {};
+    const cooldownMs = clamp(raw.cooldownMs ?? DEFAULT_CIRCUIT_COOLDOWN_MS, 1000, 24 * 60 * 60 * 1000);
+    return {
+        enabled: raw.enabled !== false,
+        hardFailureThreshold: clamp(Math.round(raw.hardFailureThreshold ?? DEFAULT_CIRCUIT_HARD_FAILURE_THRESHOLD), 1, 100),
+        failureThreshold: clamp(Math.round(raw.failureThreshold ?? DEFAULT_CIRCUIT_FAILURE_THRESHOLD), 1, 100),
+        cooldownMs,
+        maxCooldownMs: Math.max(cooldownMs, clamp(raw.maxCooldownMs ?? DEFAULT_CIRCUIT_MAX_COOLDOWN_MS, 1000, 7 * 24 * 60 * 60 * 1000)),
+    };
+}
+function openCircuitFor(providerId, nowMs) {
+    const health = providerHealth.get(providerId);
+    return health && health.openUntilMs > nowMs ? health : undefined;
+}
+function recordProviderOutcome(policy, run, nowMs) {
+    if (run.ok) {
+        providerHealth.delete(run.providerId);
+        return;
+    }
+    const prior = providerHealth.get(run.providerId);
+    const hard = isHardProviderFailure(run.error);
+    const consecutiveFailures = (prior?.consecutiveFailures ?? 0) + 1;
+    const next = {
+        consecutiveFailures,
+        lastHard: hard,
+        openUntilMs: prior?.openUntilMs ?? 0,
+        openCount: prior?.openCount ?? 0,
+        lastError: run.error,
+    };
+    const threshold = hard ? policy.hardFailureThreshold : policy.failureThreshold;
+    if (consecutiveFailures >= threshold) {
+        const windowMs = Math.min(policy.maxCooldownMs, policy.cooldownMs * Math.pow(2, next.openCount));
+        next.openUntilMs = nowMs + windowMs;
+        next.openCount += 1;
+    }
+    providerHealth.set(run.providerId, next);
+}
+function circuitOpenResult(provider, health, nowMs) {
+    const remainingSeconds = Math.max(1, Math.ceil((health.openUntilMs - nowMs) / 1000));
+    return {
+        providerId: provider.id,
+        label: provider.label,
+        configured: provider.configured,
+        ok: false,
+        tookMs: 0,
+        rawCount: 0,
+        attempts: 0,
+        results: [],
+        discardedResults: [],
+        retryHistory: [],
+        error: `circuit open: skipped for ${remainingSeconds}s more after ${health.consecutiveFailures} consecutive failure(s); last error: ${health.lastError ?? "unknown"}`,
+    };
+}
+function resolveRankingOptions(config, providerIds) {
+    if (config.rankingStrategy !== "rrf") {
+        return DEFAULT_RANKING_OPTIONS;
+    }
+    return {
+        strategy: RRF_RANKING_STRATEGY,
+        rrfK: clamp(config.rrfK ?? DEFAULT_RRF_K, 1, 1000),
+        weights: new Map(providerIds.map((providerId) => [
+            providerId,
+            clamp(resolveProviderConfig(config, providerId).weight ?? DEFAULT_PROVIDER_WEIGHT, MIN_PROVIDER_WEIGHT, MAX_PROVIDER_WEIGHT),
+        ])),
+    };
+}
+/**
+ * Result-count contracts verified against the OpenClaw generic web-search
+ * adapters. Search Fusion always sends the adapter-facing `count` argument;
+ * each adapter translates or applies it as described below.
+ *
+ * | Provider        | Native request field               | Maximum |
+ * |-----------------|------------------------------------|---------|
+ * | exa             | `numResults`                       | 100     |
+ * | parallel        | `advanced_settings.max_results`    | 40      |
+ * | parallel-free   | client-side slice of MCP response  | 40      |
+ * | tavily          | `max_results`                      | 20      |
+ *
+ * The object also records every other catalog provider's generic 10-result
+ * contract. Both Firecrawl adapters intentionally cap generic paid and
+ * keyless searches at 10 even though the provider-specific Firecrawl tool can
+ * request more. Parallel Free's 40-result ceiling is applied only after the
+ * hosted free MCP returns its fixed-size response, so this broker does not
+ * increase free-tier upstream usage. Unknown third-party providers retain the
+ * historical default of 5 because their native ceiling is not known here.
+ */
+const PROVIDER_RESULT_COUNT_CONTRACTS = {
+    brave: {
+        maxResults: 10,
+        adapterHandling: "native count query parameter",
+    },
+    codex: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    duckduckgo: {
+        maxResults: 10,
+        adapterHandling: "client-side result slice",
+        freeTier: true,
+    },
+    exa: {
+        maxResults: 100,
+        adapterHandling: "native numResults",
+    },
+    firecrawl: {
+        maxResults: 10,
+        adapterHandling: "native limit",
+    },
+    "firecrawl-free": {
+        maxResults: 10,
+        adapterHandling: "native limit",
+        freeTier: true,
+    },
+    gemini: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    grok: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    kimi: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    minimax: {
+        maxResults: 10,
+        adapterHandling: "client-side result slice",
+    },
+    ollama: {
+        maxResults: 10,
+        adapterHandling: "native max_results",
+    },
+    parallel: {
+        maxResults: 40,
+        adapterHandling: "native advanced_settings.max_results",
+    },
+    "parallel-free": {
+        maxResults: 40,
+        adapterHandling: "client-side slice of fixed MCP response",
+        freeTier: true,
+    },
+    perplexity: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    searxng: {
+        maxResults: 10,
+        adapterHandling: "generic adapter contract",
+    },
+    tavily: {
+        maxResults: 20,
+        adapterHandling: "native max_results",
+    },
+};
 function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -359,14 +581,33 @@ function asConfig(pluginConfig) {
         ? pluginConfig
         : {};
 }
+function resolveMergeDedupeOptions(config) {
+    return {
+        enabled: config.fuzzyDedupe !== false,
+        trackingParams: config.trackingParams,
+        trackingParamMode: config.trackingParamMode,
+    };
+}
 function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
+}
+function resolveProviderNativeMaxResults(providerId) {
+    return (PROVIDER_RESULT_COUNT_CONTRACTS[providerId.toLowerCase()]?.maxResults ??
+        DEFAULT_GENERIC_PROVIDER_MAX_RESULTS);
+}
+function resolveProviderDefaultResultCount(providerId) {
+    return (PROVIDER_RESULT_COUNT_CONTRACTS[providerId.toLowerCase()]?.maxResults ??
+        DEFAULT_UNKNOWN_PROVIDER_COUNT);
+}
+function resolveResultCount(value, fallback, max) {
+    const finiteValue = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+    return clamp(Math.floor(finiteValue), 1, max);
 }
 function roundScore(value) {
     return Math.round(value * 1_000_000) / 1_000_000;
 }
 function applyProviderWeight(score, weight) {
-    return Math.max(0.01, roundScore(score * weight));
+    return Math.max(0, roundScore(score * weight));
 }
 function resolveProviderConfig(config, providerId) {
     return config.providerConfig?.[providerId] ?? {};
@@ -389,11 +630,17 @@ function resolveRetryConfig(config, providerId) {
 }
 function resolveRuntimeProviderConfig(request, config, providerId) {
     const providerConfig = resolveProviderConfig(config, providerId);
+    const nativeMaxResults = resolveProviderNativeMaxResults(providerId);
+    const maxResults = resolveResultCount(providerConfig.maxResults, nativeMaxResults, nativeMaxResults);
+    const defaultCount = providerConfig.maxResults === undefined
+        ? Math.min(resolveProviderDefaultResultCount(providerId), maxResults)
+        : maxResults;
     return {
-        count: clamp(request.count ?? providerConfig.count ?? config.countPerProvider ?? DEFAULT_COUNT_PER_PROVIDER, 1, 10),
+        count: resolveResultCount(request.count ?? providerConfig.count ?? config.countPerProvider, defaultCount, maxResults),
         timeoutMs: clamp(providerConfig.timeoutMs ?? config.providerTimeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS, 1000, 120000),
         retry: resolveRetryConfig(config, providerId),
         weight: clamp(providerConfig.weight ?? DEFAULT_PROVIDER_WEIGHT, MIN_PROVIDER_WEIGHT, MAX_PROVIDER_WEIGHT),
+        scoreCalibration: providerConfig.scoreCalibration,
     };
 }
 function buildProviderArgs(request, config, providerId) {
@@ -451,6 +698,300 @@ function rawErrorMessage(error) {
         // Ignore stringify errors and fall back to a generic message.
     }
     return "Unknown error";
+}
+function asHttpStatus(value) {
+    if (typeof value === "number" && Number.isInteger(value)) {
+        return value;
+    }
+    if (typeof value === "string" && /^\d{3}$/.test(value.trim())) {
+        return Number(value);
+    }
+    return undefined;
+}
+function extractHttpFailureDetails(error) {
+    const queue = [error];
+    const visited = new Set();
+    const headers = [];
+    let status;
+    while (queue.length > 0 && visited.size < 12) {
+        const candidate = queue.shift();
+        if (!candidate || typeof candidate !== "object" || visited.has(candidate)) {
+            continue;
+        }
+        visited.add(candidate);
+        const record = candidate;
+        status ??=
+            asHttpStatus(record.status) ??
+                asHttpStatus(record.statusCode) ??
+                asHttpStatus(record.httpStatus);
+        if (record.headers !== undefined) {
+            headers.push(record.headers);
+        }
+        for (const key of ["response", "cause", "error"]) {
+            if (record[key] && typeof record[key] === "object") {
+                queue.push(record[key]);
+            }
+        }
+    }
+    if (status === undefined) {
+        const match = asErrorMessage(error).match(/(?:^|\D)(429|503)(?:\D|$)/);
+        status = match ? Number(match[1]) : undefined;
+    }
+    return { status, headers };
+}
+function asHeaderStrings(value) {
+    if (Array.isArray(value)) {
+        return value.flatMap((entry) => asHeaderStrings(entry));
+    }
+    if (typeof value === "string" || typeof value === "number") {
+        return [String(value).trim()].filter(Boolean);
+    }
+    return [];
+}
+function readHeaderValues(headers, name) {
+    if (!headers || typeof headers !== "object") {
+        return [];
+    }
+    const values = [];
+    const getter = headers.get;
+    if (typeof getter === "function") {
+        try {
+            values.push(...asHeaderStrings(getter.call(headers, name)));
+        }
+        catch {
+            // Fall through to plain-object lookup.
+        }
+    }
+    const plainHeaders = headers;
+    for (const [key, value] of Object.entries(plainHeaders)) {
+        if (key.toLowerCase() === name) {
+            values.push(...asHeaderStrings(value));
+        }
+    }
+    return [...new Set(values)];
+}
+function parseNumericHeader(value) {
+    const normalized = value.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) {
+        return undefined;
+    }
+    return Number(normalized);
+}
+function clampRateLimitDelay(delayMs) {
+    if (Number.isNaN(delayMs)) {
+        return undefined;
+    }
+    if (delayMs <= 0)
+        return 0;
+    if (delayMs >= MAX_RATE_LIMIT_WAIT_MS)
+        return MAX_RATE_LIMIT_WAIT_MS;
+    return clamp(Math.ceil(delayMs), 0, MAX_RATE_LIMIT_WAIT_MS);
+}
+const HTTP_DATE_SHORT_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const HTTP_DATE_LONG_WEEKDAYS = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const HTTP_DATE_MONTHS = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+];
+function buildHttpDate(params) {
+    const weekday = [...HTTP_DATE_SHORT_WEEKDAYS, ...HTTP_DATE_LONG_WEEKDAYS].indexOf(params.weekday);
+    const weekdayIndex = weekday >= HTTP_DATE_SHORT_WEEKDAYS.length ? weekday - HTTP_DATE_SHORT_WEEKDAYS.length : weekday;
+    const monthIndex = HTTP_DATE_MONTHS.indexOf(params.month);
+    const day = Number(params.day);
+    const hour = Number(params.hour);
+    const minute = Number(params.minute);
+    const second = Number(params.second);
+    if (weekdayIndex < 0 ||
+        monthIndex < 0 ||
+        day < 1 ||
+        day > 31 ||
+        hour > 23 ||
+        minute > 59 ||
+        second > 59) {
+        return undefined;
+    }
+    const dateMs = Date.UTC(params.year, monthIndex, day, hour, minute, second);
+    const date = new Date(dateMs);
+    if (date.getUTCFullYear() !== params.year ||
+        date.getUTCMonth() !== monthIndex ||
+        date.getUTCDate() !== day ||
+        date.getUTCDay() !== weekdayIndex) {
+        return undefined;
+    }
+    return dateMs;
+}
+function parseHttpDate(value, nowMs) {
+    const normalized = value.trim();
+    const imfFixdate = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(normalized);
+    if (imfFixdate) {
+        return buildHttpDate({
+            weekday: imfFixdate[1],
+            day: imfFixdate[2],
+            month: imfFixdate[3],
+            year: Number(imfFixdate[4]),
+            hour: imfFixdate[5],
+            minute: imfFixdate[6],
+            second: imfFixdate[7],
+        });
+    }
+    const rfc850Date = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(normalized);
+    if (rfc850Date) {
+        const currentYear = new Date(nowMs).getUTCFullYear();
+        let year = Math.floor(currentYear / 100) * 100 + Number(rfc850Date[4]);
+        if (year - currentYear > 50)
+            year -= 100;
+        return buildHttpDate({
+            weekday: rfc850Date[1],
+            day: rfc850Date[2],
+            month: rfc850Date[3],
+            year,
+            hour: rfc850Date[5],
+            minute: rfc850Date[6],
+            second: rfc850Date[7],
+        });
+    }
+    const asctimeDate = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(normalized);
+    if (!asctimeDate)
+        return undefined;
+    return buildHttpDate({
+        weekday: asctimeDate[1],
+        day: asctimeDate[3].trim(),
+        month: asctimeDate[2],
+        year: Number(asctimeDate[7]),
+        hour: asctimeDate[4],
+        minute: asctimeDate[5],
+        second: asctimeDate[6],
+    });
+}
+function parseRetryAfter(value, nowMs) {
+    const deltaSeconds = parseNumericHeader(value);
+    if (deltaSeconds !== undefined) {
+        return clampRateLimitDelay(deltaSeconds * 1000);
+    }
+    const dateMs = parseHttpDate(value, nowMs);
+    return dateMs === undefined ? undefined : clampRateLimitDelay(dateMs - nowMs);
+}
+function parseResetSeconds(value, nowMs) {
+    const numeric = parseNumericHeader(value);
+    if (numeric === undefined) {
+        const dateMs = parseHttpDate(value, nowMs);
+        return dateMs === undefined ? undefined : clampRateLimitDelay(dateMs - nowMs);
+    }
+    if (numeric >= 1_000_000_000_000) {
+        return clampRateLimitDelay(numeric - nowMs);
+    }
+    if (numeric >= 1_000_000_000) {
+        return clampRateLimitDelay(numeric * 1000 - nowMs);
+    }
+    return clampRateLimitDelay(numeric * 1000);
+}
+function parseResetMilliseconds(value, nowMs) {
+    const numeric = parseNumericHeader(value);
+    if (numeric === undefined) {
+        return undefined;
+    }
+    return clampRateLimitDelay(numeric >= 1_000_000_000_000 ? numeric - nowMs : numeric);
+}
+function parseDurationHeader(value) {
+    const normalized = value.trim().toLowerCase();
+    const matcher = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+    const multipliers = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+    let totalMs = 0;
+    let consumed = "";
+    for (const match of normalized.matchAll(matcher)) {
+        totalMs += Number(match[1]) * multipliers[match[2]];
+        consumed += match[0];
+    }
+    if (!consumed || consumed !== normalized.replace(/\s+/g, "")) {
+        return undefined;
+    }
+    return clampRateLimitDelay(totalMs);
+}
+function extractRateLimitHeader(error, nowMs) {
+    const details = extractHttpFailureDetails(error);
+    if (details.status !== 429 && details.status !== 503) {
+        return { status: details.status, header: { hadHeader: false } };
+    }
+    const specifications = [
+        {
+            names: ["retry-after"],
+            parse: (value) => parseRetryAfter(value, nowMs),
+        },
+        {
+            names: [
+                "retry-after-ms",
+                "x-retry-after-ms",
+                "x-ms-retry-after-ms",
+                "x-ratelimit-reset-ms",
+                "x-rate-limit-reset-ms",
+                "ratelimit-reset-ms",
+            ],
+            parse: (value) => parseResetMilliseconds(value, nowMs),
+        },
+        {
+            names: [
+                "x-ratelimit-reset",
+                "x-rate-limit-reset",
+                "ratelimit-reset",
+                "x-ratelimit-reset-after",
+                "x-rate-limit-reset-after",
+                "ratelimit-reset-after",
+            ],
+            parse: (value) => parseResetSeconds(value, nowMs),
+        },
+        {
+            names: [
+                "x-ratelimit-reset-requests",
+                "x-rate-limit-reset-requests",
+                "x-ratelimit-reset-tokens",
+                "x-rate-limit-reset-tokens",
+            ],
+            parse: parseDurationHeader,
+        },
+    ];
+    const parsed = [];
+    let hadHeader = false;
+    for (const specification of specifications) {
+        for (const name of specification.names) {
+            for (const headers of details.headers) {
+                const values = readHeaderValues(headers, name);
+                hadHeader ||= values.length > 0;
+                for (const value of values) {
+                    const delayMs = specification.parse(value);
+                    if (delayMs !== undefined) {
+                        parsed.push({ delayMs, source: name });
+                    }
+                }
+            }
+        }
+    }
+    const longest = parsed.sort((a, b) => b.delayMs - a.delayMs)[0];
+    return {
+        status: details.status,
+        header: {
+            delayMs: longest?.delayMs,
+            hadHeader,
+            source: longest?.source,
+        },
+    };
 }
 function isProviderRunTaskRejection(value) {
     return (value !== null &&
@@ -511,6 +1052,8 @@ function shouldRetry(error, errorMessage) {
     // Rate limits heal with time even when the message also names the API key.
     if (isRateLimitMessage(errorMessage))
         return true;
+    if (isHardProviderFailure(errorMessage))
+        return false;
     if (NON_RETRIABLE_STATUS_PATTERN.test(errorMessage))
         return false;
     return !NON_RETRIABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(errorMessage));
@@ -520,9 +1063,27 @@ function computeBackoffDelay(policy, attempt) {
         return 0;
     return Math.min(policy.maxBackoffMs, Math.round(policy.backoffMs * Math.pow(policy.backoffMultiplier, Math.max(0, attempt - 1))));
 }
-function computeRetryDelay(policy, attempt, errorMessage) {
+function resolveRetryTiming(policy, attempt, error, errorMessage, nowMs) {
     const configured = computeBackoffDelay(policy, attempt);
-    return isRateLimitMessage(errorMessage) ? Math.max(2000, configured) : configured;
+    const { status, header } = extractRateLimitHeader(error, nowMs);
+    const explicitRateLimit = status === 429 || isRateLimitMessage(errorMessage);
+    const rateLimited = explicitRateLimit || (status === 503 && header.hadHeader);
+    const overridesMessageHeuristics = explicitRateLimit || (status === 503 && header.delayMs !== undefined);
+    if (header.delayMs !== undefined) {
+        return {
+            delayMs: Math.max(configured, header.delayMs),
+            rateLimited,
+            overridesMessageHeuristics,
+            source: header.source,
+        };
+    }
+    return {
+        delayMs: explicitRateLimit
+            ? Math.max(DEFAULT_RATE_LIMIT_BACKOFF_MS, configured)
+            : configured,
+        rateLimited,
+        overridesMessageHeuristics,
+    };
 }
 function mergeFlags(...flagLists) {
     return [...new Set(flagLists.flatMap((flags) => [...flags]))].sort();
@@ -560,15 +1121,43 @@ const PAGE_CONTENT_FLAGS = new Set(["sponsored", "video", "community"]);
 function penaltyFlags(entry) {
     return mergeFlags(flagsOnEveryVariant(entry.variants), entry.flags.filter((flag) => PAGE_CONTENT_FLAGS.has(flag)));
 }
-function mergedSortOrder(sourceTierMode) {
-    return sourceTierMode === "off"
-        ? [...MERGED_SORT_ORDER]
-        : ["score:desc", "bestSourceTier:desc", "bestRank:asc", "providerCount:desc", "title:asc"];
+function mergedSortOrder() {
+    return [...MERGED_SORT_ORDER];
 }
-function computeMergedScoreBreakdown(entry, sourceTierMode) {
+function computeRrfScore(entry, ranking) {
+    const bestRankByProvider = new Map();
+    for (const variant of entry.variants) {
+        const current = bestRankByProvider.get(variant.providerId);
+        if (current === undefined || variant.rawRank < current) {
+            bestRankByProvider.set(variant.providerId, variant.rawRank);
+        }
+    }
+    let sum = 0;
+    for (const [providerId, rank] of bestRankByProvider) {
+        sum += (ranking.weights.get(providerId) ?? DEFAULT_PROVIDER_WEIGHT) / (ranking.rrfK + Math.max(1, rank));
+    }
+    return roundScore(sum * (ranking.rrfK + 1));
+}
+function computeMergedScoreBreakdown(entry, sourceTierMode, ranking = DEFAULT_RANKING_OPTIONS) {
     const bestVariantScore = entry.variants.reduce((max, variant) => Math.max(max, variant.score), 0);
+    if (ranking.strategy === RRF_RANKING_STRATEGY) {
+        const rrfScore = computeRrfScore(entry, ranking);
+        const tierAdjustment = sourceTierMergedAdjustment(pickLowerSourceTier(entry.bestSourceTier, pageFlagTierCap(entry.flags)), sourceTierMode);
+        const flagPenalty = mergedFlagPenalty(penaltyFlags(entry));
+        return {
+            bestVariantScore,
+            corroborationBonus: 0,
+            bestRankBonus: 0,
+            tierAdjustment,
+            flagPenalty,
+            rrfScore,
+            finalScore: Math.max(0.01, rrfScore + tierAdjustment - flagPenalty),
+        };
+    }
     const corroborationBonus = Math.max(0, entry.providerCount - 1) * CORROBORATION_BONUS_PER_PROVIDER;
-    const bestRankBonus = Math.max(0, 0.35 - (entry.bestRank - 1) * 0.04);
+    // Rank is an explicit tie-breaker after provider priority. Folding it into
+    // the score would silently make rank take precedence over provider priority.
+    const bestRankBonus = 0;
     // bestSourceTier is the best of any variant, so one provider that did not
     // flag an ad or a video would otherwise lift the whole merged page; the
     // larger agreement bonus made that enough to reach #1.
@@ -583,26 +1172,24 @@ function computeMergedScoreBreakdown(entry, sourceTierMode) {
         finalScore: Math.max(0.01, bestVariantScore + corroborationBonus + bestRankBonus + tierAdjustment - flagPenalty),
     };
 }
-function compareMergedCandidates(a, b, sourceTierMode) {
+function compareMergedCandidates(a, b) {
     if (b.score !== a.score)
         return b.score - a.score;
-    if (sourceTierMode !== "off") {
-        const tierDelta = compareSourceTierDesc(a.bestSourceTier, b.bestSourceTier);
-        if (tierDelta !== 0)
-            return tierDelta;
+    if (a.providerPriority !== b.providerPriority) {
+        return a.providerPriority - b.providerPriority;
     }
     if (a.bestRank !== b.bestRank)
         return a.bestRank - b.bestRank;
-    if (b.providerCount !== a.providerCount)
-        return b.providerCount - a.providerCount;
-    return a.title.localeCompare(b.title);
+    return a.insertionIndex - b.insertionIndex;
 }
 function buildRankingExplanation(params) {
     return {
-        strategy: MERGED_RANKING_STRATEGY,
+        strategy: params.strategy,
         rank: params.rank,
         scoreBreakdown: params.scoreBreakdown,
         tieBreakers: {
+            providerPriority: params.providerPriority,
+            priorityProvider: params.priorityProvider,
             bestSourceTier: params.bestSourceTier,
             bestRank: params.bestRank,
             providerCount: params.providerCount,
@@ -610,68 +1197,153 @@ function buildRankingExplanation(params) {
         },
     };
 }
-function emptyRankingMeta(sourceTierMode) {
+function emptyRankingMeta(strategy = MERGED_RANKING_STRATEGY) {
     return {
-        strategy: MERGED_RANKING_STRATEGY,
-        sortOrder: mergedSortOrder(sourceTierMode),
+        strategy,
+        sortOrder: mergedSortOrder(),
         consideredCount: 0,
         returnedCount: 0,
         droppedCount: 0,
         dropped: [],
     };
 }
-function mergeResults(results, maxMergedResults, sourceTierMode) {
-    const merged = new Map();
-    // Whether each merged snippet is the page's own text. A snippet copied from
-    // an answer digest is the same text for every citation, so any provider
-    // snippet for the page replaces it, however short.
-    const snippetFromPage = new Map();
-    for (const provider of results) {
-        for (const item of provider.results) {
-            const existing = merged.get(item.canonicalUrl);
-            if (!existing) {
-                snippetFromPage.set(item.canonicalUrl, item.snippetSource === "provider");
-                merged.set(item.canonicalUrl, {
-                    title: item.title,
-                    url: item.url,
-                    canonicalUrl: item.canonicalUrl,
-                    snippet: item.snippet,
-                    truncated: item.truncated,
-                    siteName: item.siteName,
-                    providers: [item.providerId],
-                    providerCount: 1,
-                    bestRank: item.rawRank,
-                    bestSourceTier: item.sourceTier,
-                    flags: [...item.flags],
-                    rankings: [
-                        {
-                            providerId: item.providerId,
-                            rawRank: item.rawRank,
-                            score: item.score,
-                            nativeScore: item.nativeScore,
-                            sourceType: item.sourceType,
-                            sourceTier: item.sourceTier,
-                            flags: [...item.flags],
-                        },
-                    ],
-                    variants: [item],
-                });
-                continue;
+function compareRepresentativeResults(a, b, sourceTierMode) {
+    if (a.rawRank !== b.rawRank)
+        return a.rawRank - b.rawRank;
+    if (b.score !== a.score)
+        return b.score - a.score;
+    if (sourceTierMode !== "off") {
+        const tierDelta = compareSourceTierDesc(a.sourceTier, b.sourceTier);
+        if (tierDelta !== 0)
+            return tierDelta;
+    }
+    const providerDelta = a.providerId.localeCompare(b.providerId);
+    if (providerDelta !== 0)
+        return providerDelta;
+    return a.originalUrl.localeCompare(b.originalUrl);
+}
+function pickBestSnippet(items) {
+    const withSnippets = items.filter((item) => typeof item.snippet === "string" && item.snippet.trim().length > 0);
+    if (withSnippets.length === 0) {
+        return {};
+    }
+    const informative = withSnippets.filter((item) => normalizeTitle(item.snippet).length > 0);
+    const informativeOrAll = informative.length > 0 ? informative : withSnippets;
+    // A snippet copied from an answer digest is the same text for every
+    // citation, so the page's own provider snippet wins, however short.
+    const pageSnippets = informativeOrAll.filter((item) => item.snippetSource === "provider");
+    const candidates = pageSnippets.length > 0 ? pageSnippets : informativeOrAll;
+    const best = candidates.reduce((current, item) => item.snippet.length > current.snippet.length ? item : current);
+    return {
+        snippet: best.snippet,
+        ...(best.truncated ? { truncated: true } : {}),
+    };
+}
+function buildMergeGroups(results, dedupe) {
+    const indexed = results.flatMap((provider) => provider.results.map((item) => ({
+        item,
+        fuzzyUrl: dedupe.enabled
+            ? analyzeFuzzyUrl(item.originalUrl, dedupe)
+            : {
+                canonicalUrl: item.canonicalUrl,
+                meaningfulQuery: "",
+            },
+    })));
+    const parent = indexed.map((_, index) => index);
+    const find = (index) => {
+        let root = index;
+        while (parent[root] !== root) {
+            root = parent[root];
+        }
+        while (parent[index] !== index) {
+            const next = parent[index];
+            parent[index] = root;
+            index = next;
+        }
+        return root;
+    };
+    const union = (left, right) => {
+        const leftRoot = find(left);
+        const rightRoot = find(right);
+        if (leftRoot !== rightRoot) {
+            parent[rightRoot] = leftRoot;
+        }
+    };
+    const byCanonicalUrl = new Map();
+    indexed.forEach((entry, index) => {
+        const prior = byCanonicalUrl.get(entry.fuzzyUrl.canonicalUrl);
+        if (prior === undefined) {
+            byCanonicalUrl.set(entry.fuzzyUrl.canonicalUrl, index);
+        }
+        else {
+            union(prior, index);
+        }
+    });
+    if (dedupe.enabled) {
+        const byTitleHostAndQuery = new Map();
+        indexed.forEach((entry, index) => {
+            const title = normalizeTitle(entry.item.title);
+            if (!entry.fuzzyUrl.host ||
+                !entry.fuzzyUrl.canonicalUrl.startsWith("https://") ||
+                !title) {
+                return;
             }
-            existing.variants.push(item);
-            // Variants share a dedupe key but may differ in scheme. Upgrade only the
-            // scheme so the displayed host stays the first provider's spelling.
-            if (existing.url.startsWith("http://") && item.url.startsWith("https://")) {
-                existing.url = `https://${existing.url.slice("http://".length)}`;
+            const titleKey = [
+                entry.fuzzyUrl.host,
+                entry.fuzzyUrl.meaningfulQuery,
+                title,
+            ].join("\u0000");
+            const prior = byTitleHostAndQuery.get(titleKey);
+            if (prior === undefined) {
+                byTitleHostAndQuery.set(titleKey, index);
             }
-            if (!existing.providers.includes(item.providerId)) {
-                existing.providers.push(item.providerId);
+            else {
+                union(prior, index);
             }
-            existing.providerCount = existing.providers.length;
-            existing.bestRank = Math.min(existing.bestRank, item.rawRank);
-            existing.bestSourceTier = pickHigherSourceTier(existing.bestSourceTier, item.sourceTier);
-            existing.flags = mergeFlags(existing.flags, item.flags);
-            existing.rankings.push({
+        });
+    }
+    const groups = new Map();
+    indexed.forEach((entry, index) => {
+        const root = find(index);
+        const group = groups.get(root);
+        if (group) {
+            group.push(entry);
+        }
+        else {
+            groups.set(root, [entry]);
+        }
+    });
+    return [...groups.values()];
+}
+function mergeResults(results, maxMergedResults, sourceTierMode, dedupe, providerOrder = results.map((provider) => provider.providerId), ranking = DEFAULT_RANKING_OPTIONS) {
+    const providerPriorities = new Map(providerOrder.map((providerId, index) => [providerId, index]));
+    const mergeCandidates = buildMergeGroups(results, dedupe).map((group, groupIndex) => {
+        const representative = [...group].sort((a, b) => compareRepresentativeResults(a.item, b.item, sourceTierMode))[0];
+        const items = group.map((entry) => entry.item);
+        const providers = [...new Set(items.map((item) => item.providerId))];
+        const flags = mergeFlags(...items.map((item) => item.flags));
+        const bestSourceTier = items.reduce((best, item) => pickHigherSourceTier(best, item.sourceTier), representative.item.sourceTier);
+        const priority = items.reduce((best, item) => {
+            const itemPriority = providerPriorities.get(item.providerId) ?? Number.MAX_SAFE_INTEGER;
+            return itemPriority < best.providerPriority
+                ? { providerPriority: itemPriority, priorityProvider: item.providerId }
+                : best;
+        }, {
+            providerPriority: Number.MAX_SAFE_INTEGER,
+            priorityProvider: representative.item.providerId,
+        });
+        return {
+            title: representative.item.title,
+            url: representative.item.url,
+            canonicalUrl: representative.fuzzyUrl.canonicalUrl,
+            ...pickBestSnippet(items),
+            siteName: representative.item.siteName ?? items.find((item) => item.siteName)?.siteName,
+            providers,
+            providerCount: providers.length,
+            bestRank: Math.min(...items.map((item) => item.rawRank)),
+            bestSourceTier,
+            flags,
+            rankings: items.map((item) => ({
                 providerId: item.providerId,
                 rawRank: item.rawRank,
                 score: item.score,
@@ -679,28 +1351,14 @@ function mergeResults(results, maxMergedResults, sourceTierMode) {
                 sourceType: item.sourceType,
                 sourceTier: item.sourceTier,
                 flags: [...item.flags],
-            });
-            if (item.snippet) {
-                const existingIsPageSnippet = snippetFromPage.get(item.canonicalUrl) === true;
-                const itemIsPageSnippet = item.snippetSource === "provider";
-                const better = !existing.snippet ||
-                    (itemIsPageSnippet && !existingIsPageSnippet) ||
-                    (itemIsPageSnippet === existingIsPageSnippet && existing.snippet.length < item.snippet.length);
-                if (better) {
-                    existing.snippet = item.snippet;
-                    existing.truncated = item.truncated;
-                    snippetFromPage.set(item.canonicalUrl, itemIsPageSnippet);
-                }
-            }
-            if (existing.title.length < item.title.length) {
-                existing.title = item.title;
-            }
-            if (!existing.siteName && item.siteName) {
-                existing.siteName = item.siteName;
-            }
-        }
-    }
-    const rankedCandidates = [...merged.values()]
+            })),
+            variants: items,
+            providerPriority: priority.providerPriority,
+            priorityProvider: priority.priorityProvider,
+            insertionIndex: groupIndex,
+        };
+    });
+    const rankedCandidates = mergeCandidates
         .map((entry) => {
         const normalized = {
             ...entry,
@@ -730,26 +1388,30 @@ function mergeResults(results, maxMergedResults, sourceTierMode) {
                 return a.providerId.localeCompare(b.providerId);
             }),
         };
-        const scoreBreakdown = computeMergedScoreBreakdown(normalized, sourceTierMode);
+        const scoreBreakdown = computeMergedScoreBreakdown(normalized, sourceTierMode, ranking);
         return {
             ...normalized,
             score: scoreBreakdown.finalScore,
             scoreBreakdown,
         };
     })
-        .sort((a, b) => compareMergedCandidates(a, b, sourceTierMode));
+        .sort(compareMergedCandidates);
     const mergedResults = rankedCandidates
         .slice(0, maxMergedResults)
         .map((entry, index) => {
-        const { scoreBreakdown, ...base } = entry;
+        const { scoreBreakdown, providerPriority, priorityProvider, insertionIndex: _insertionIndex, ...base } = entry;
+        void _insertionIndex;
         return {
             ...base,
             ranking: buildRankingExplanation({
+                strategy: ranking.strategy,
                 rank: index + 1,
                 title: base.title,
                 bestRank: base.bestRank,
                 bestSourceTier: base.bestSourceTier,
                 providerCount: base.providerCount,
+                providerPriority,
+                priorityProvider,
                 scoreBreakdown,
             }),
         };
@@ -767,10 +1429,10 @@ function mergeResults(results, maxMergedResults, sourceTierMode) {
     return {
         results: mergedResults,
         ranking: rankedCandidates.length === 0
-            ? emptyRankingMeta(sourceTierMode)
+            ? emptyRankingMeta(ranking.strategy)
             : {
-                strategy: MERGED_RANKING_STRATEGY,
-                sortOrder: mergedSortOrder(sourceTierMode),
+                strategy: ranking.strategy,
+                sortOrder: mergedSortOrder(),
                 consideredCount: rankedCandidates.length,
                 returnedCount: mergedResults.length,
                 droppedCount: dropped.length,
@@ -778,11 +1440,24 @@ function mergeResults(results, maxMergedResults, sourceTierMode) {
             },
     };
 }
-function buildEvidenceTable(results, answers) {
+function buildEvidenceTable(results, answers, dedupe) {
     const citationSupportByUrl = new Map();
+    const mergedUrlByVariantUrl = new Map();
+    for (const result of results) {
+        mergedUrlByVariantUrl.set(result.canonicalUrl, result.canonicalUrl);
+        for (const variant of result.variants) {
+            const variantUrl = dedupe.enabled
+                ? analyzeFuzzyUrl(variant.originalUrl, dedupe).canonicalUrl
+                : variant.canonicalUrl;
+            mergedUrlByVariantUrl.set(variantUrl, result.canonicalUrl);
+        }
+    }
     for (const answer of answers) {
         for (const citationUrl of answer.citations) {
-            const canonicalCitationUrl = canonicalizeUrl(citationUrl);
+            const citationVariantUrl = dedupe.enabled
+                ? analyzeFuzzyUrl(citationUrl, dedupe).canonicalUrl
+                : canonicalizeUrl(citationUrl);
+            const canonicalCitationUrl = mergedUrlByVariantUrl.get(citationVariantUrl) ?? citationVariantUrl;
             if (!canonicalCitationUrl) {
                 continue;
             }
@@ -843,6 +1518,7 @@ function buildEvidenceTable(results, answers) {
 async function runProvider(params) {
     const start = Date.now();
     const providerConfig = resolveRuntimeProviderConfig(params.request, params.brokerConfig, params.provider.id);
+    validateScoreCalibrationConfig(providerConfig.scoreCalibration);
     const retryPolicy = providerConfig.retry;
     const providerArgs = buildProviderArgs(params.request, params.brokerConfig, params.provider.id);
     const retryHistory = [];
@@ -863,8 +1539,7 @@ async function runProvider(params) {
         retryHistory,
         error,
     });
-    for (let attempt = 1; attempt <= retryPolicy.maxAttempts; attempt += 1) {
-        attempts = attempt;
+    while (attempts < retryPolicy.maxAttempts) {
         if (Date.now() >= params.deadlineAt) {
             return failure("deadline exceeded");
         }
@@ -873,6 +1548,28 @@ async function runProvider(params) {
                 ? "deadline exceeded"
                 : asErrorMessage(createAbortError(params.signal.reason)));
         }
+        const cooldown = params.cooldowns.get(params.provider.id);
+        const cooldownRemainingMs = cooldown ? cooldown.untilMs - Date.now() : 0;
+        if (cooldown && cooldownRemainingMs <= 0) {
+            params.cooldowns.delete(params.provider.id);
+        }
+        else if (cooldown && cooldownRemainingMs > 0) {
+            const remainingBudgetMs = Math.max(0, params.deadlineAt - Date.now());
+            if (cooldownRemainingMs >= remainingBudgetMs) {
+                return failure(`Rate-limit wait of ${cooldownRemainingMs}ms from ${cooldown.source} exceeds the remaining total timeout budget of ${remainingBudgetMs}ms.`);
+            }
+            try {
+                await sleep(cooldownRemainingMs, params.signal);
+            }
+            catch (sleepError) {
+                return failure(params.signal.reason instanceof DeadlineExceededError
+                    ? "deadline exceeded"
+                    : asErrorMessage(sleepError));
+            }
+            continue;
+        }
+        attempts += 1;
+        const attempt = attempts;
         try {
             const remainingMs = Math.max(1, params.deadlineAt - Date.now());
             const attemptTimeoutMs = Math.min(providerConfig.timeoutMs, remainingMs);
@@ -895,14 +1592,26 @@ async function runProvider(params) {
                 payload: response.result,
                 sourceTierMode: params.sourceTierMode,
                 maxSnippetLength: params.maxSnippetLength,
+                urlOptions: params.urlOptions,
+                query: params.request.query,
                 maxAnswerLength: params.maxAnswerLength,
             });
             if (normalized.error) {
-                throw new Error(normalized.error);
+                const providerError = new Error(normalized.error);
+                providerError.response = response.result;
+                throw providerError;
             }
-            const weightedResults = normalized.results.map((result) => ({
+            const calibrated = calibrateProviderScores(normalized.results, providerConfig.scoreCalibration);
+            const weightedResults = normalized.results.map((result, index) => ({
                 ...result,
-                score: applyProviderWeight(result.score, providerConfig.weight),
+                score: applyProviderWeight(applySearchResultQuality({
+                    relevanceScore: calibrated.scores[index] ?? 0,
+                    sourceType: result.sourceType,
+                    sourceTier: result.sourceTier,
+                    flags: result.flags,
+                    sourceTierMode: params.sourceTierMode,
+                    normalizeHighTier: true,
+                }), providerConfig.weight),
             }));
             return {
                 providerId: params.provider.id,
@@ -910,8 +1619,8 @@ async function runProvider(params) {
                 configured: params.provider.configured,
                 ok: true,
                 tookMs: Date.now() - start,
-                rawCount: normalized.results.length,
-                attempts: attempt,
+                rawCount: normalized.results.length + normalized.discardedResults.length,
+                attempts,
                 rawPayload: response.result,
                 results: weightedResults,
                 discardedResults: normalized.discardedResults,
@@ -924,20 +1633,36 @@ async function runProvider(params) {
                 params.signal.reason instanceof DeadlineExceededError ||
                 Date.now() >= params.deadlineAt;
             lastError = deadlineExceeded ? "deadline exceeded" : asErrorMessage(error);
+            const retryStartedAt = Date.now();
+            const retryTiming = resolveRetryTiming(retryPolicy, attempt, error, lastError, retryStartedAt);
             const canRetry = !params.signal.aborted &&
                 !deadlineExceeded &&
                 attempt < retryPolicy.maxAttempts &&
-                shouldRetry(error, lastError);
+                (retryTiming.overridesMessageHeuristics || shouldRetry(error, lastError));
+            if (retryTiming.rateLimited && retryTiming.delayMs > 0) {
+                const nextCooldown = {
+                    untilMs: retryStartedAt + retryTiming.delayMs,
+                    source: retryTiming.source ?? "rate-limit response",
+                };
+                const currentCooldown = params.cooldowns.get(params.provider.id);
+                if (!currentCooldown || nextCooldown.untilMs > currentCooldown.untilMs) {
+                    params.cooldowns.set(params.provider.id, nextCooldown);
+                }
+            }
             if (!canRetry) {
                 return failure(lastError);
             }
-            const delayMs = computeRetryDelay(retryPolicy, attempt, lastError);
-            if (Date.now() + delayMs >= params.deadlineAt) {
-                // No time left to wait and retry. The attempt itself finished, so
-                // report why it failed rather than a deadline that never fired.
-                return failure(lastError);
+            const delayMs = retryTiming.delayMs;
+            const remainingBudgetMs = Math.max(0, params.deadlineAt - Date.now());
+            if (delayMs >= remainingBudgetMs) {
+                return failure(retryTiming.rateLimited
+                    ? `Rate-limit wait of ${delayMs}ms${retryTiming.source ? ` from ${retryTiming.source}` : ""} exceeds the remaining total timeout budget of ${remainingBudgetMs}ms.`
+                    : lastError);
             }
             retryHistory.push({ attempt, error: lastError, delayMs });
+            if (retryTiming.rateLimited) {
+                continue;
+            }
             try {
                 await sleep(delayMs, params.signal);
             }
@@ -968,16 +1693,39 @@ function exposeAnswer(answer, includeRaw) {
         }),
     };
 }
+function selectProviderEvidence(entries) {
+    const seenProviders = new Set();
+    return entries.filter((entry) => {
+        if (seenProviders.has(entry.providerId)) {
+            return false;
+        }
+        seenProviders.add(entry.providerId);
+        return true;
+    });
+}
+function selectMergedVariants(result, includeRaw) {
+    return includeRaw ? result.variants : selectProviderEvidence(result.variants);
+}
 function exposeMergedResult(result, includeRaw) {
     return {
         ...result,
-        variants: result.variants.map((variant) => exposeResult(variant, includeRaw)),
+        rankings: includeRaw ? result.rankings : selectProviderEvidence(result.rankings),
+        variants: selectMergedVariants(result, includeRaw).map((variant) => exposeResult(variant, includeRaw)),
     };
+}
+function exposeRankingMeta(ranking, includeRaw) {
+    return includeRaw
+        ? ranking
+        : {
+            ...ranking,
+            dropped: [],
+        };
 }
 export async function runSearchFusion(params) {
     const start = Date.now();
     const brokerConfig = asConfig(params.pluginConfig);
     const sourceTierMode = coerceSourceTierMode(brokerConfig.sourceTierMode);
+    const dedupe = resolveMergeDedupeOptions(brokerConfig);
     const includeRawPayloads = params.request.includeRawPayloads ?? brokerConfig.includeRawPayloads ?? false;
     const includeDiscarded = params.request.includeDiscarded ?? brokerConfig.includeDiscarded ?? false;
     const maxSnippetLength = clamp(brokerConfig.maxSnippetLength ?? DEFAULT_MAX_SNIPPET_LENGTH, 100, 5000);
@@ -1020,8 +1768,8 @@ export async function runSearchFusion(params) {
             discardedResults: [],
             answers: [],
             results: [],
-            ranking: emptyRankingMeta(sourceTierMode),
-            evidenceTable: buildEvidenceTable([], []),
+            ranking: emptyRankingMeta(resolveRankingOptions(brokerConfig, []).strategy),
+            evidenceTable: buildEvidenceTable([], [], dedupe),
             output,
             externalContent: {
                 untrusted: true,
@@ -1037,9 +1785,33 @@ export async function runSearchFusion(params) {
     const runController = new AbortController();
     const removeOuterRelay = relayAbort(params.signal, runController);
     const deadlineTimer = setTimeout(() => runController.abort(new DeadlineExceededError()), Math.max(0, deadlineAt - Date.now()));
+    const providerCooldowns = new Map();
+    const circuitBreaker = resolveCircuitBreaker(brokerConfig);
+    const healthCheckedAt = Date.now();
+    const openCircuits = new Map();
+    if (circuitBreaker.enabled) {
+        for (const provider of selectedProviders) {
+            const health = openCircuitFor(provider.id, healthCheckedAt);
+            if (health)
+                openCircuits.set(provider.id, health);
+        }
+        // Never skip the whole selection: when every provider is cooling off, probe them all.
+        if (openCircuits.size === selectedProviders.length)
+            openCircuits.clear();
+    }
     const providerRunTasks = selectedProviders.map((provider) => {
         const startedAt = Date.now();
+        const openHealth = openCircuits.get(provider.id);
+        if (openHealth) {
+            return {
+                provider,
+                startedAt,
+                skipped: true,
+                promise: Promise.resolve(circuitOpenResult(provider, openHealth, startedAt)),
+            };
+        }
         return {
+            skipped: false,
             provider,
             startedAt,
             promise: raceWithSignal(resolveDelegatedRuntimeConfig({
@@ -1055,9 +1827,11 @@ export async function runSearchFusion(params) {
                 provider,
                 sourceTierMode,
                 maxSnippetLength,
+                urlOptions: dedupe.enabled ? dedupe : undefined,
                 maxAnswerLength,
                 signal: runController.signal,
                 deadlineAt,
+                cooldowns: providerCooldowns,
                 agentDir: params.agentDir,
                 runtimeMetadata: params.runtimeMetadata,
             })), runController.signal).catch((error) => {
@@ -1088,7 +1862,21 @@ export async function runSearchFusion(params) {
             error: rejection?.error ?? settled.reason,
         });
     });
-    const merged = mergeResults(providerRuns.filter((run) => run.ok), maxMergedResults, sourceTierMode);
+    if (circuitBreaker.enabled && !params.signal?.aborted) {
+        const recordedAt = Date.now();
+        providerRuns.forEach((run, index) => {
+            if (!providerRunTasks[index].skipped)
+                recordProviderOutcome(circuitBreaker, run, recordedAt);
+        });
+    }
+    const okRuns = providerRuns.filter((run) => run.ok);
+    const contributingProviders = new Set(okRuns.filter((run) => run.results.length > 0).map((run) => run.providerId)).size;
+    // Fuzzy dedupe is a fusion feature: a single contributing provider keeps its
+    // raw result set (exact-match dedupe only) unless fuzzyDedupe is explicitly true.
+    const mergeDedupe = brokerConfig.fuzzyDedupe !== true && contributingProviders <= 1
+        ? { ...dedupe, enabled: false }
+        : dedupe;
+    const merged = mergeResults(okRuns, maxMergedResults, sourceTierMode, mergeDedupe, selectedProviders.map((provider) => provider.id), resolveRankingOptions(brokerConfig, selectedProviders.map((provider) => provider.id)));
     const mergedResults = merged.results;
     const internalDiscardedResults = providerRuns.flatMap((run) => run.discardedResults);
     const internalAnswers = providerRuns
@@ -1096,6 +1884,18 @@ export async function runSearchFusion(params) {
         .filter((answer) => Boolean(answer));
     const answers = internalAnswers.map((answer) => exposeAnswer(answer, includeRawPayloads));
     const visibleMergedResults = mergedResults.map((result) => exposeMergedResult(result, includeRawPayloads));
+    const readPagesConfig = resolveReadPagesConfig(brokerConfig.readPages);
+    const pageReads = readPagesConfig.enabled && visibleMergedResults.length > 0
+        ? await readTopPages({
+            query: params.request.query,
+            results: visibleMergedResults,
+            config: readPagesConfig,
+            signal: params.signal,
+            deadlineAt,
+            deps: params.pageReaderDeps,
+        })
+        : undefined;
+    const defaultProviderEvidence = new Set(mergedResults.flatMap((result) => selectMergedVariants(result, false)));
     const discardedResults = includeDiscarded
         ? internalDiscardedResults.map((result) => exposeResult(result, includeRawPayloads))
         : [];
@@ -1130,7 +1930,9 @@ export async function runSearchFusion(params) {
             configured: run.configured,
             error: run.error,
             answer: run.answer ? exposeAnswer(run.answer, includeRawPayloads) : undefined,
-            results: run.results.map((result) => exposeResult(result, includeRawPayloads)),
+            results: run.results
+                .filter((result) => includeRawPayloads || defaultProviderEvidence.has(result))
+                .map((result) => exposeResult(result, includeRawPayloads)),
             discardedResults: includeDiscarded
                 ? run.discardedResults.map((result) => exposeResult(result, includeRawPayloads))
                 : [],
@@ -1140,8 +1942,9 @@ export async function runSearchFusion(params) {
         discardedResults,
         answers,
         results: visibleMergedResults,
-        ranking: merged.ranking,
-        evidenceTable: buildEvidenceTable(visibleMergedResults, answers),
+        ...(pageReads ? { pageReads } : {}),
+        ranking: exposeRankingMeta(merged.ranking, includeRawPayloads),
+        evidenceTable: buildEvidenceTable(visibleMergedResults, answers, dedupe),
         output,
         externalContent: {
             untrusted: true,
@@ -1191,6 +1994,9 @@ export function renderFusionSummary(payload, includeFailures = false) {
             }
             if (result.snippet) {
                 lines.push(`   ${result.snippet}`);
+            }
+            for (const passage of result.passages ?? []) {
+                lines.push(`   > ${passage}`);
             }
         });
     }

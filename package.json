@@ -1,6 +1,6 @@
 {
   "name": "@vacinc/search-fusion",
-  "version": "0.2.2",
+  "version": "0.3.1",
   "description": "Federated OpenClaw web search fusion that fans out across configured providers, merges results, and preserves attribution.",
   "type": "module",
   "main": "./dist/index.js",
@@ -29,8 +29,8 @@
       "minGatewayVersion": "2026.4.26"
     },
     "build": {
-      "openclawVersion": "2026.4.9",
-      "pluginSdkVersion": "2026.4.9"
+      "openclawVersion": "2026.12.10",
+      "pluginSdkVersion": "2026.12.10"
     }
   },
   "scripts": {
@@ -52,9 +52,9 @@
     "openclaw": ">=2026.4.26"
   },
   "devDependencies": {
-    "@openclaw/plugin-inspector": "0.4.6",
+    "@openclaw/plugin-inspector": "0.5.0",
     "@types/node": "^22.20.7",
-    "openclaw": "2026.12.2",
+    "openclaw": "2026.12.10",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "yaml": "2.9.1"

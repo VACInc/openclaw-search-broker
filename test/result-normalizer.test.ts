@@ -80,6 +80,37 @@ test("normalizeProviderPayload preserves full answer content and citation detail
   assert.equal(normalized.results[1]?.title, "GitHub");
 });
 
+test("normalizeProviderPayload preserves configured meaningful parameters in results and citations", () => {
+  const normalized = normalizeProviderPayload({
+    providerId: "gemini",
+    payload: {
+      content: "Grounded answer.",
+      results: [
+        {
+          title: "Referenced story",
+          url: "https://example.com/story?ref=one",
+        },
+      ],
+      citations: ["https://example.com/source?ref=answer"],
+    },
+    urlOptions: {
+      trackingParams: [],
+      trackingParamMode: "override",
+    },
+  });
+
+  assert.equal(normalized.results[0]?.url, "https://example.com/story?ref=one");
+  assert.equal(normalized.results[0]?.canonicalUrl, "https://example.com/story?ref=one");
+  assert.deepEqual(normalized.results[0]?.flags, []);
+  assert.deepEqual(normalized.answer?.citations, [
+    "https://example.com/source?ref=answer",
+  ]);
+  assert.equal(
+    normalized.answer?.citationDetails[0]?.url,
+    "https://example.com/source?ref=answer",
+  );
+});
+
 test("normalizeProviderPayload tags sponsored/video/community items deterministically", () => {
   const normalized = normalizeProviderPayload({
     providerId: "tavily",
@@ -260,6 +291,25 @@ test("normalizeProviderPayload applies sourceTierMode scoring deterministically"
   assert.equal(offCitation?.sourceTier, "low");
   assert.equal(strictCitation?.sourceTier, "low");
   assert.ok((offCitation?.score ?? 0) > (strictCitation?.score ?? 0));
+});
+
+test("normalizeProviderPayload strips OpenClaw wrapper markers from titles", () => {
+  const wrap = (text: string, id: string) =>
+    `\n<<<EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>\nSource: Web Search\n---\n${text}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="${id}">>>`;
+  const normalized = normalizeProviderPayload({
+    providerId: "brave",
+    payload: {
+      results: [
+        { title: wrap("Release zfs-2.3.0", "t1"), url: "https://github.com/openzfs/zfs/releases/tag/zfs-2.3.0", description: wrap("RAIDZ expansion", "d1") },
+        { title: wrap("", "t2"), url: "https://example.com/fallback-title" },
+      ],
+    },
+  });
+
+  assert.equal(normalized.results[0]?.title, "Release zfs-2.3.0");
+  assert.equal(normalized.results[0]?.snippet, "RAIDZ expansion");
+  // A title that is empty once unwrapped falls back to the URL-derived title.
+  assert.equal(normalized.results[1]?.title, "example.com");
 });
 
 test("normalizeProviderPayload falls back to answer when content has no usable text", () => {

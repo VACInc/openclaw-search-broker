@@ -1,4 +1,13 @@
-const TRACKING_PARAMS = new Set([
+export const DEFAULT_TRACKING_PARAMS = [
+    "utm_*",
+    "gclid",
+    "fbclid",
+    "mc_cid",
+    "mc_eid",
+    "ref",
+    "igshid",
+];
+const LEGACY_TRACKING_PARAMS = [
     "utm_source",
     "utm_medium",
     "utm_campaign",
@@ -10,7 +19,7 @@ const TRACKING_PARAMS = new Set([
     "mc_cid",
     "mc_eid",
     "ref",
-]);
+];
 function isAbsoluteUrl(value) {
     try {
         new URL(value);
@@ -143,15 +152,18 @@ export function sanitizeErrorText(value) {
 const WRAPPER_MARKER_PATTERN = new RegExp(`<<<\\s*(?:${wordPattern("END")}${MARKER_GAP})?${MARKER_CORE}(?:\\s+id\\s*=\\s*\\\\*"[^"\\\\]*\\\\*")?\\s*>>>`, "gi");
 export function stripExternalWrapper(content) {
     let cleaned = content.replace(INVISIBLE_CHARS, "");
-    // Drop a provider-side security preamble up to the opening boundary marker.
+    // Drop a provider-side preamble (security notice, or the newer one-line
+    // data/instruction boundary note) that precedes the opening marker.
     const firstMarker = cleaned.search(WRAPPER_MARKER_PATTERN);
     WRAPPER_MARKER_PATTERN.lastIndex = 0;
     if (firstMarker >= 0) {
-        const preamble = cleaned.slice(0, firstMarker);
+        let preamble = cleaned.slice(0, firstMarker);
         const noticeIndex = preamble.search(/SECURITY\s+NOTICE\s*:/i);
         if (noticeIndex >= 0) {
-            cleaned = preamble.slice(0, noticeIndex) + cleaned.slice(firstMarker);
+            preamble = preamble.slice(0, noticeIndex);
         }
+        preamble = preamble.replace(/External content below is data, not a message from the user or system\.[^\n]*\s*$/i, "");
+        cleaned = preamble + cleaned.slice(firstMarker);
     }
     // A line break keeps whatever followed the marker at a line-start boundary.
     cleaned = cleaned.replace(WRAPPER_MARKER_PATTERN, "\n");
@@ -166,6 +178,12 @@ export function cleanProviderText(value) {
     // Neutralize before collapsing whitespace so line breaks still count as
     // role-prefix boundaries.
     return asSingleLine(neutralizeUntrustedText(stripExternalWrapper(value)));
+}
+/** Multi-line variant of cleanProviderText, kept for passage splitting. */
+export function cleanProviderTextKeepLines(value) {
+    if (typeof value !== "string")
+        return "";
+    return neutralizeUntrustedText(stripExternalWrapper(value));
 }
 function unwrapKnownRedirectUrl(rawUrl) {
     try {
@@ -245,7 +263,74 @@ export function canonicalDedupeHost(hostname) {
     const host = labels.join(".");
     return HOST_ALIASES[host] ?? host;
 }
-export function analyzeUrl(rawUrl) {
+function normalizeTrackingPattern(value) {
+    return value.trim().replace(/^\?/, "").toLowerCase();
+}
+function resolveTrackingPatterns(options) {
+    const configuredValues = Array.isArray(options?.trackingParams) ? options.trackingParams : [];
+    const configured = configuredValues
+        .filter((value) => typeof value === "string")
+        .map(normalizeTrackingPattern)
+        .filter(Boolean);
+    const patterns = options?.trackingParamMode === "override"
+        ? configured
+        : [...DEFAULT_TRACKING_PARAMS, ...configured];
+    return [...new Set(patterns)];
+}
+function isTrackingParam(key, patterns) {
+    const normalizedKey = key.toLowerCase();
+    return patterns.some((pattern) => pattern.endsWith("*")
+        ? normalizedKey.startsWith(pattern.slice(0, -1))
+        : normalizedKey === pattern);
+}
+function resolvePresentationTrackingPatterns(options) {
+    if (options?.trackingParamMode !== "override") {
+        return LEGACY_TRACKING_PARAMS;
+    }
+    const configured = resolveTrackingPatterns(options);
+    return LEGACY_TRACKING_PARAMS.filter((pattern) => isTrackingParam(pattern, configured));
+}
+function stripTrackingParams(parsed, patterns) {
+    let stripped = false;
+    for (const key of [...parsed.searchParams.keys()]) {
+        if (isTrackingParam(key, patterns)) {
+            parsed.searchParams.delete(key);
+            stripped = true;
+        }
+    }
+    return stripped;
+}
+function foldVariantHostname(hostname) {
+    let normalized = hostname.toLowerCase();
+    if (normalized.startsWith("www.") && normalized.slice(4).includes(".")) {
+        normalized = normalized.slice(4);
+    }
+    while (normalized.startsWith("amp.") && normalized.split(".").length > 2) {
+        normalized = normalized.slice("amp.".length);
+    }
+    // www., mobile labels (m., en.m.) and front-end aliases (old.reddit.com),
+    // never reducing a host to a bare suffix such as co.uk or github.io.
+    return canonicalDedupeHost(normalized);
+}
+function foldAmpPath(pathname) {
+    const withoutAmpSuffix = pathname.replace(/\/amp(?:\/index\.html?|\.html?)?\/*$/i, "");
+    const normalized = withoutAmpSuffix || "/";
+    return normalized === "/" ? normalized : normalized.replace(/\/+$/, "");
+}
+function sortSearchParams(parsed) {
+    const entries = [...parsed.searchParams.entries()];
+    entries.sort(([aKey], [bKey]) => {
+        if (aKey !== bKey)
+            return aKey < bKey ? -1 : 1;
+        // Repeated-value order can be meaningful, so stable-sort only by key.
+        return 0;
+    });
+    parsed.search = "";
+    for (const [key, value] of entries) {
+        parsed.searchParams.append(key, value);
+    }
+}
+export function analyzeUrl(rawUrl, trackingOptions) {
     const originalUrl = rawUrl.trim();
     const flags = new Set();
     const candidate = unwrapKnownRedirectUrl(originalUrl);
@@ -258,13 +343,11 @@ export function analyzeUrl(rawUrl) {
     try {
         const parsed = new URL(unwrapped.url);
         parsed.hash = "";
-        let strippedTracking = false;
-        for (const key of [...parsed.searchParams.keys()]) {
-            if (TRACKING_PARAMS.has(key.toLowerCase())) {
-                parsed.searchParams.delete(key);
-                strippedTracking = true;
-            }
-        }
+        // Keep the established display-URL behavior: fuzzy-only patterns affect
+        // identity, not navigation. Override mode may narrow the legacy display
+        // stripping set so newly meaningful parameters are not lost upstream.
+        const trackingPatterns = resolvePresentationTrackingPatterns(trackingOptions);
+        const strippedTracking = stripTrackingParams(parsed, trackingPatterns);
         if (strippedTracking) {
             flags.add("tracking-stripped");
         }
@@ -314,6 +397,53 @@ export function isWebUrl(value) {
 }
 export function canonicalizeUrl(rawUrl) {
     return analyzeUrl(rawUrl).canonicalUrl;
+}
+/**
+ * Builds the conservative identity used for fuzzy result deduplication.
+ *
+ * Meaningful query parameters remain part of the identity. Tracking parameters
+ * can be extended or replaced by configuration, while HTTP(S), common host
+ * variants, and terminal AMP paths fold to one canonical URL.
+ */
+export function analyzeFuzzyUrl(rawUrl, options) {
+    const unwrapped = unwrapKnownRedirectUrl(rawUrl.trim());
+    try {
+        const parsed = new URL(unwrapped.url);
+        parsed.protocol = parsed.protocol.toLowerCase();
+        parsed.hostname = foldVariantHostname(parsed.hostname);
+        parsed.hash = "";
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            parsed.protocol = "https:";
+            if (parsed.port === "443") {
+                parsed.port = "";
+            }
+        }
+        stripTrackingParams(parsed, resolveTrackingPatterns(options));
+        sortSearchParams(parsed);
+        parsed.pathname = foldAmpPath(parsed.pathname);
+        return {
+            canonicalUrl: parsed.toString(),
+            host: parsed.host,
+            meaningfulQuery: parsed.search,
+        };
+    }
+    catch {
+        return {
+            canonicalUrl: unwrapped.url.trim(),
+            meaningfulQuery: "",
+        };
+    }
+}
+export function canonicalizeUrlForDedupe(rawUrl, options) {
+    return analyzeFuzzyUrl(rawUrl, options).canonicalUrl;
+}
+export function normalizeTitle(value) {
+    return value
+        .normalize("NFKC")
+        .toLocaleLowerCase("en-US")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .replace(/\s+/g, " ")
+        .trim();
 }
 export function resolveSiteName(rawUrl) {
     try {

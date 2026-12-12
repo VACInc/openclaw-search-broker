@@ -42,6 +42,9 @@ test("plugin source imports a known set of openclaw SDK subpaths", () => {
     "openclaw/plugin-sdk/runtime-config-snapshot",
     "openclaw/plugin-sdk/secret-input",
     "openclaw/plugin-sdk/secret-input-runtime",
+    // Branch-only: page reading.
+    "openclaw/plugin-sdk/ssrf-runtime",
+    "openclaw/plugin-sdk/web-content-extractor",
   ]);
 });
 

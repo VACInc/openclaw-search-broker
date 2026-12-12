@@ -18,6 +18,8 @@ import {
   runSearchFusion,
 } from "./src/search-fusion.js";
 import { wrapModelVisibleSearchPayload } from "./src/external-content.js";
+import { buildModelVisibleSearchPayload } from "./src/model-output.js";
+import { summarizePageReads } from "./src/page-reader.js";
 import type { ProviderSelectionRequest, SearchRuntime } from "./src/types.js";
 
 // Re-export the capability taxonomy so consumers can import directly from the
@@ -64,9 +66,10 @@ const SearchFusionParameters = Type.Object(
     ),
     count: Type.Optional(
       Type.Integer({
-        description: "Number of results to request from each provider (1-10).",
+        description:
+          "Number of results to request from each provider (1-100). Each request is clamped to providerConfig.<id>.maxResults and the delegated provider's native maximum.",
         minimum: 1,
-        maximum: 10,
+        maximum: 100,
       }),
     ),
     maxMergedResults: Type.Optional(
@@ -87,7 +90,10 @@ const SearchFusionParameters = Type.Object(
       Type.Boolean({ description: "Include provider failures in the human-readable summary." }),
     ),
     includeRawPayloads: Type.Optional(
-      Type.Boolean({ description: "Include full provider payloads and raw normalized items. Defaults to false." }),
+      Type.Boolean({
+        description:
+          "Include full provider payloads, complete normalized provider runs, duplicate merged evidence, and detailed dropped-result records. Defaults to false.",
+      }),
     ),
     includeDiscarded: Type.Optional(
       Type.Boolean({ description: "Include items discarded from merging (missing URL, or a URL that is not http(s)). Defaults to false." }),
@@ -210,15 +216,21 @@ function createSearchFusionProvider(api: SearchFusionPluginApi): SearchFusionWeb
           runtimeMetadata: ctx.runtimeMetadata,
           agentDir: ctx.agentDir,
         });
+        logPageReads(api, payload.pageReads);
+        // web_search output is size-capped by OpenClaw: send the compact view.
         return {
-          content: await wrapModelVisibleSearchPayload(
-            wantsCompactOutput(api.pluginConfig) ? compactSearchPayload(payload) : payload,
-          ),
+          content: await wrapModelVisibleSearchPayload(buildModelVisibleSearchPayload(payload), 0),
           externalContent: payload.externalContent,
         };
       },
     }),
   };
+}
+
+/** Page-reader skips are otherwise invisible: the model view omits pageReads. */
+function logPageReads(api: { logger?: { info?: (message: string) => void } }, reads: Parameters<typeof summarizePageReads>[0]) {
+  const line = summarizePageReads(reads);
+  if (line) api.logger?.info?.(line);
 }
 
 const plugin = {
@@ -243,6 +255,7 @@ const plugin = {
           request: params as SearchFusionRequest,
           signal,
         });
+        logPageReads(searchApi, payload.pageReads);
 
         const full = {
           summary: renderFusionSummary(payload, Boolean((params as { includeFailures?: boolean }).includeFailures)),

@@ -5,6 +5,8 @@ import { findMissingProviders, KNOWN_PROVIDERS } from "./src/provider-catalog.js
 import { ALL_PROVIDER_CAPABILITIES, filterByAnyCapability, filterByCapabilities, hasCapability, resolveProviderCapabilities, } from "./src/provider-capabilities.js";
 import { compactSearchPayload, listRuntimeWebSearchProviders, renderFusionSummary, runSearchFusion, } from "./src/search-fusion.js";
 import { wrapModelVisibleSearchPayload } from "./src/external-content.js";
+import { buildModelVisibleSearchPayload } from "./src/model-output.js";
+import { summarizePageReads } from "./src/page-reader.js";
 // Re-export the capability taxonomy so consumers can import directly from the
 // plugin entry point without knowing internal file structure.
 export { ALL_PROVIDER_CAPABILITIES, filterByAnyCapability, filterByCapabilities, hasCapability, resolveProviderCapabilities, KNOWN_PROVIDERS, };
@@ -25,9 +27,9 @@ const SearchFusionParameters = Type.Object({
     mode: Type.Optional(Type.String({ description: "Optional mode name. Uses configured modes, or built-in starter modes (fast, balanced, deep) when custom modes are not set." })),
     providers: Type.Optional(Type.Array(Type.String({ description: "Explicit provider id, or use 'all' / '*' to fan out to every configured provider. Explicit selections bypass excludeProviders; unknown ids are errors." }))),
     count: Type.Optional(Type.Integer({
-        description: "Number of results to request from each provider (1-10).",
+        description: "Number of results to request from each provider (1-100). Each request is clamped to providerConfig.<id>.maxResults and the delegated provider's native maximum.",
         minimum: 1,
-        maximum: 10,
+        maximum: 100,
     })),
     maxMergedResults: Type.Optional(Type.Integer({
         description: "Maximum merged results returned after dedupe (1-50).",
@@ -42,7 +44,9 @@ const SearchFusionParameters = Type.Object({
     search_lang: Type.Optional(Type.String({ description: "Provider-specific search language code when supported." })),
     ui_lang: Type.Optional(Type.String({ description: "Locale code for UI elements when supported." })),
     includeFailures: Type.Optional(Type.Boolean({ description: "Include provider failures in the human-readable summary." })),
-    includeRawPayloads: Type.Optional(Type.Boolean({ description: "Include full provider payloads and raw normalized items. Defaults to false." })),
+    includeRawPayloads: Type.Optional(Type.Boolean({
+        description: "Include full provider payloads, complete normalized provider runs, duplicate merged evidence, and detailed dropped-result records. Defaults to false.",
+    })),
     includeDiscarded: Type.Optional(Type.Boolean({ description: "Include items discarded from merging (missing URL, or a URL that is not http(s)). Defaults to false." })),
 }, { additionalProperties: false });
 function asJsonResult(payload) {
@@ -105,13 +109,21 @@ function createSearchFusionProvider(api) {
                     runtimeMetadata: ctx.runtimeMetadata,
                     agentDir: ctx.agentDir,
                 });
+                logPageReads(api, payload.pageReads);
+                // web_search output is size-capped by OpenClaw: send the compact view.
                 return {
-                    content: await wrapModelVisibleSearchPayload(wantsCompactOutput(api.pluginConfig) ? compactSearchPayload(payload) : payload),
+                    content: await wrapModelVisibleSearchPayload(buildModelVisibleSearchPayload(payload), 0),
                     externalContent: payload.externalContent,
                 };
             },
         }),
     };
+}
+/** Page-reader skips are otherwise invisible: the model view omits pageReads. */
+function logPageReads(api, reads) {
+    const line = summarizePageReads(reads);
+    if (line)
+        api.logger?.info?.(line);
 }
 const plugin = {
     id: "search-fusion",
@@ -133,6 +145,7 @@ const plugin = {
                     request: params,
                     signal,
                 });
+                logPageReads(searchApi, payload.pageReads);
                 const full = {
                     summary: renderFusionSummary(payload, Boolean(params.includeFailures)),
                     payload,

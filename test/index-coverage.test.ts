@@ -104,7 +104,7 @@ test("the provider tool works without a tool context", async () => {
   clearRuntimeConfigSnapshot();
   const registered = registerWith({ providers: [{ id: "brave", label: "Brave", key: "k" }] }).provider();
   const result = await registered?.createTool().execute({ query: "no ctx", providers: ["brave"] });
-  assert.match(result?.content ?? "", /"providersSucceeded": \[\n\s+"brave"\n\s+\]/);
+  assert.match(result?.content ?? "", /"providersSucceeded":\s*\[\s*"brave"\s*\]/);
   assert.deepEqual(result?.externalContent, {
     untrusted: true,
     source: "web_search",

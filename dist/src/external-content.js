@@ -20,10 +20,13 @@ async function resolveWrapWebContent() {
         .catch(() => fallbackWrapWebContent);
     return await wrapWebContentPromise;
 }
-/** Wrap one complete serialized search payload at its model-visible exit. */
-export async function wrapModelVisibleSearchPayload(payload) {
+/**
+ * Wrap one complete serialized search payload at its model-visible exit.
+ * `indent` 0 serializes compactly for size-capped surfaces.
+ */
+export async function wrapModelVisibleSearchPayload(payload, indent = 2) {
     const wrapWebContent = await resolveWrapWebContent();
     // Sanitize after serialization too: JSON escaping changes how quotes and
     // newlines look, and raw provider fields are not cleaned field by field.
-    return wrapWebContent(neutralizeUntrustedText(JSON.stringify(payload, null, 2)), "web_search");
+    return wrapWebContent(neutralizeUntrustedText(JSON.stringify(payload, null, indent > 0 ? indent : undefined)), "web_search");
 }

@@ -3,8 +3,11 @@ import type {
   NormalizedSearchResult,
   ProviderAnswerCitation,
   ProviderAnswerDigest,
+  ScoreCalibrationPoint,
+  ScoreCalibrationStrategy,
   SearchResultFlag,
   SearchResultSourceType,
+  SearchFusionScoreCalibrationConfig,
   SourceTierMode,
 } from "./types.js";
 import {
@@ -12,7 +15,17 @@ import {
   coerceSourceTierMode,
   sourceTierMultiplier,
 } from "./source-tier.js";
-import { analyzeUrl, canonicalDedupeHost, cleanProviderText, isWebUrl, resolveSiteName, truncate } from "./text.js";
+import { focusSnippet } from "./page-reader.js";
+import {
+  analyzeUrl,
+  canonicalDedupeHost,
+  cleanProviderText,
+  cleanProviderTextKeepLines,
+  isWebUrl,
+  resolveSiteName,
+  truncate,
+  type FuzzyUrlOptions,
+} from "./text.js";
 
 const DEFAULT_MAX_SNIPPET_LENGTH = 500;
 /** Answer digests are whole synthesized answers, so they get a larger cap than per-page snippets. */
@@ -167,6 +180,209 @@ function normalizeNativeScore(value: number | undefined, index: number): number 
   return Math.max(0.1, 1 - index * 0.08);
 }
 
+export type ScoreCalibrationFallback =
+  | "single-result"
+  | "missing-or-invalid-scores"
+  | "constant-scores";
+
+export type CalibratedProviderScores = {
+  scores: number[];
+  strategy: ScoreCalibrationStrategy;
+  fallback?: ScoreCalibrationFallback;
+};
+
+function roundScore(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function rankScores(results: readonly NormalizedSearchResult[]): number[] {
+  return results.map((result, index) => {
+    const rawRank =
+      Number.isFinite(result.rawRank) && result.rawRank > 0
+        ? result.rawRank
+        : index + 1;
+    return roundScore(1 / rawRank);
+  });
+}
+
+function resolveCalibrationStrategy(
+  config: SearchFusionScoreCalibrationConfig | undefined,
+): ScoreCalibrationStrategy {
+  if (config?.strategy) {
+    if (!["minmax", "rank", "fixed", "none"].includes(config.strategy)) {
+      throw new Error(`Unknown score calibration strategy: ${String(config.strategy)}`);
+    }
+    return config.strategy;
+  }
+  return config?.curve ? "fixed" : "minmax";
+}
+
+function validateCalibrationCurve(
+  curve: readonly ScoreCalibrationPoint[] | undefined,
+): readonly ScoreCalibrationPoint[] {
+  if (!curve || curve.length < 2) {
+    throw new Error("Fixed score calibration requires at least two curve points.");
+  }
+
+  curve.forEach((point, index) => {
+    if (!Number.isFinite(point.input) || !Number.isFinite(point.output)) {
+      throw new Error(`Score calibration curve point ${index + 1} must contain finite numbers.`);
+    }
+    if (point.output < 0 || point.output > 1) {
+      throw new Error(
+        `Score calibration curve point ${index + 1} output must be between 0 and 1.`,
+      );
+    }
+    if (index > 0 && point.input <= curve[index - 1]!.input) {
+      throw new Error("Score calibration curve inputs must be strictly increasing.");
+    }
+    if (index > 0 && point.output < curve[index - 1]!.output) {
+      throw new Error("Score calibration curve outputs must be non-decreasing.");
+    }
+  });
+
+  return curve;
+}
+
+export function validateScoreCalibrationConfig(
+  config: SearchFusionScoreCalibrationConfig | undefined,
+): void {
+  const strategy = resolveCalibrationStrategy(config);
+  if (strategy === "fixed") {
+    validateCalibrationCurve(config?.curve);
+  }
+}
+
+function applyCalibrationCurve(
+  score: number,
+  curve: readonly ScoreCalibrationPoint[],
+): number {
+  if (score <= curve[0]!.input) {
+    return curve[0]!.output;
+  }
+
+  const last = curve.at(-1)!;
+  if (score >= last.input) {
+    return last.output;
+  }
+
+  for (let index = 1; index < curve.length; index += 1) {
+    const upper = curve[index]!;
+    if (score > upper.input) {
+      continue;
+    }
+
+    const lower = curve[index - 1]!;
+    const progress = (score - lower.input) / (upper.input - lower.input);
+    return lower.output + progress * (upper.output - lower.output);
+  }
+
+  return last.output;
+}
+
+/**
+ * Calibrate one provider's native relevance scores before cross-provider merge.
+ *
+ * Missing, non-finite, negative, constant, and singleton score sets use rank
+ * fallback as a complete set. Falling back as a set avoids mixing incomparable
+ * native and synthetic scores within one provider run.
+ */
+export function calibrateProviderScores(
+  results: readonly NormalizedSearchResult[],
+  config?: SearchFusionScoreCalibrationConfig,
+): CalibratedProviderScores {
+  const configuredStrategy = resolveCalibrationStrategy(config);
+  const fixedCurve =
+    configuredStrategy === "fixed" ? validateCalibrationCurve(config?.curve) : undefined;
+  if (results.length === 0) {
+    return { scores: [], strategy: configuredStrategy };
+  }
+
+  if (configuredStrategy === "rank") {
+    return { scores: rankScores(results), strategy: "rank" };
+  }
+
+  const nativeScores = results.map((result) => result.nativeScore);
+  if (
+    nativeScores.some(
+      (score) => typeof score !== "number" || !Number.isFinite(score) || score < 0,
+    )
+  ) {
+    return {
+      scores: rankScores(results),
+      strategy: "rank",
+      fallback: "missing-or-invalid-scores",
+    };
+  }
+
+  const finiteScores = nativeScores as number[];
+  if (configuredStrategy === "none") {
+    return {
+      scores: finiteScores.map((score) => roundScore(Math.min(1, score))),
+      strategy: "none",
+    };
+  }
+
+  if (configuredStrategy === "fixed") {
+    return {
+      scores: finiteScores.map((score) =>
+        roundScore(applyCalibrationCurve(score, fixedCurve!)),
+      ),
+      strategy: "fixed",
+    };
+  }
+
+  if (results.length === 1) {
+    return {
+      scores: rankScores(results),
+      strategy: "rank",
+      fallback: "single-result",
+    };
+  }
+
+  const minimum = Math.min(...finiteScores);
+  const maximum = Math.max(...finiteScores);
+  if (maximum === minimum) {
+    return {
+      scores: rankScores(results),
+      strategy: "rank",
+      fallback: "constant-scores",
+    };
+  }
+
+  return {
+    scores: finiteScores.map((score) =>
+      roundScore((score - minimum) / (maximum - minimum)),
+    ),
+    strategy: "minmax",
+  };
+}
+
+export function applySearchResultQuality(params: {
+  relevanceScore: number;
+  sourceType: SearchResultSourceType;
+  sourceTier: NormalizedSearchResult["sourceTier"];
+  flags: readonly SearchResultFlag[];
+  sourceTierMode: SourceTierMode;
+  normalizeHighTier?: boolean;
+}): number {
+  const boundedRelevance = params.normalizeHighTier
+    ? Math.min(1, Math.max(0, params.relevanceScore))
+    : Math.max(0, params.relevanceScore);
+  const preTierScore = Math.max(
+    params.normalizeHighTier ? 0 : 0.05,
+    boundedRelevance * sourceTypeWeight(params.sourceType) - flagPenalty(params.flags),
+  );
+  const tierMultiplier = sourceTierMultiplier(params.sourceTier, params.sourceTierMode);
+  const highTierMultiplier = params.normalizeHighTier
+    ? sourceTierMultiplier("high", params.sourceTierMode)
+    : 1;
+  const qualityScore = preTierScore * (tierMultiplier / highTierMultiplier);
+  return params.normalizeHighTier
+    ? Math.min(1, Math.max(0, qualityScore))
+    : Math.max(0.01, qualityScore);
+}
+
 function mapResultArray(params: {
   items: unknown[];
   providerId: string;
@@ -175,6 +391,9 @@ function mapResultArray(params: {
   fallbackSnippet?: string;
   fallbackTruncated?: boolean;
   maxSnippetLength: number;
+  urlOptions?: FuzzyUrlOptions;
+  /** When set, long snippets keep their query-relevant windows instead of the head. */
+  query?: string;
 }): {
   results: NormalizedSearchResult[];
   discardedResults: DiscardedSearchResult[];
@@ -186,15 +405,27 @@ function mapResultArray(params: {
     const stringItem = typeof item === "string" ? item.trim() : "";
     const obj = asObject(item);
     const rawUrl = stringItem || firstString(obj, ["url", "link", "href"]);
-    const cleanedProviderSnippet = providerSnippetText(obj);
-    const providerSnippet = limitText(cleanedProviderSnippet || undefined, params.maxSnippetLength);
+    const rawProviderSnippet = firstString(obj, ["description", "snippet", "content", "body", "text", "summary"]);
+    const cleanedProviderSnippet = rawProviderSnippet
+      ? cleanProviderText(rawProviderSnippet)
+      : providerSnippetText(obj);
+    const focused = params.query
+      ? focusSnippet(
+          rawProviderSnippet ? cleanProviderTextKeepLines(rawProviderSnippet) : cleanedProviderSnippet,
+          params.query,
+          params.maxSnippetLength,
+        )
+      : undefined;
+    const providerSnippet = focused
+      ? { value: focused, truncated: true }
+      : limitText(cleanedProviderSnippet || undefined, params.maxSnippetLength);
     const fallbackSnippet = limitText(params.fallbackSnippet, params.maxSnippetLength);
     const snippet = providerSnippet.value ?? fallbackSnippet.value;
     const snippetTruncated = providerSnippet.value
       ? providerSnippet.truncated
       : fallbackSnippet.truncated || params.fallbackTruncated === true;
 
-    const analyzedUrl = rawUrl ? analyzeUrl(rawUrl) : undefined;
+    const analyzedUrl = rawUrl ? analyzeUrl(rawUrl, params.urlOptions) : undefined;
     // Only http(s) pages become results. Other schemes (javascript:, data:,
     // file:, ...) and free text, including targets unwrapped from a redirect
     // link, would otherwise reach UIs and models as clickable result links.
@@ -215,19 +446,19 @@ function mapResultArray(params: {
     const itemFlags = detectItemFlags(obj, analyzedUrl.url);
     const flags = mergeFlags(analyzedUrl.flags as SearchResultFlag[], itemFlags);
     const sourceTier = classifySourceTier({ sourceType: params.sourceType, flags });
+    // Delegated providers wrap titles in OpenClaw's untrusted-content markers too.
     const title =
       firstCleanText(obj, ["title", "name", "headline", "label"]) ??
       cleanProviderText(titleFromUrl(analyzedUrl.url));
     const nativeScore = firstNumber(obj, ["score", "confidence", "relevance"]);
     const baseScore = normalizeNativeScore(nativeScore, index);
-    const preTierScore = Math.max(
-      0.05,
-      baseScore * sourceTypeWeight(params.sourceType) - flagPenalty(flags),
-    );
-    const score = Math.max(
-      0.01,
-      preTierScore * sourceTierMultiplier(sourceTier, params.sourceTierMode),
-    );
+    const score = applySearchResultQuality({
+      relevanceScore: baseScore,
+      sourceType: params.sourceType,
+      sourceTier,
+      flags,
+      sourceTierMode: params.sourceTierMode,
+    });
 
     results.push({
       title,
@@ -252,17 +483,20 @@ function mapResultArray(params: {
   return { results, discardedResults };
 }
 
-function buildCitationDetails(citationsRaw: unknown[]): ProviderAnswerCitation[] {
+function buildCitationDetails(
+  citationsRaw: unknown[],
+  urlOptions?: FuzzyUrlOptions,
+): ProviderAnswerCitation[] {
   return citationsRaw.flatMap<ProviderAnswerCitation>((entry) => {
     if (typeof entry === "string") {
-      const analyzed = analyzeUrl(entry.trim());
+      const analyzed = analyzeUrl(entry.trim(), urlOptions);
       return isWebUrl(analyzed.url) ? [{ url: analyzed.url, raw: entry }] : [];
     }
 
     const obj = asObject(entry);
     const url = firstString(obj, ["url", "link", "href"]);
     if (!url) return [];
-    const analyzed = analyzeUrl(url);
+    const analyzed = analyzeUrl(url, urlOptions);
     if (!isWebUrl(analyzed.url)) return [];
 
     return [
@@ -279,6 +513,7 @@ export function extractProviderAnswer(
   payload: Record<string, unknown>,
   providerId: string,
   maxAnswerLength = DEFAULT_MAX_ANSWER_LENGTH,
+  urlOptions?: FuzzyUrlOptions,
 ): ProviderAnswerDigest | undefined {
   const rawFullContent = firstCleanText(payload, ["content", "answer"]);
   if (!rawFullContent) return undefined;
@@ -286,7 +521,7 @@ export function extractProviderAnswer(
   const summaryMaxLength = Math.min(320, maxAnswerLength);
 
   const citationsRaw = Array.isArray(payload.citations) ? payload.citations : [];
-  const citationDetails = buildCitationDetails(citationsRaw);
+  const citationDetails = buildCitationDetails(citationsRaw, urlOptions);
 
   return {
     providerId,
@@ -304,6 +539,8 @@ export function normalizeProviderPayload(params: {
   payload: Record<string, unknown>;
   sourceTierMode?: SourceTierMode;
   maxSnippetLength?: number;
+  urlOptions?: FuzzyUrlOptions;
+  query?: string;
   maxAnswerLength?: number;
 }): {
   results: NormalizedSearchResult[];
@@ -320,7 +557,7 @@ export function normalizeProviderPayload(params: {
     100,
     Math.min(MAX_ANSWER_LENGTH_LIMIT, params.maxAnswerLength ?? DEFAULT_MAX_ANSWER_LENGTH),
   );
-  const answer = extractProviderAnswer(payload, params.providerId, maxAnswerLength);
+  const answer = extractProviderAnswer(payload, params.providerId, maxAnswerLength, params.urlOptions);
   const sourceTierMode = coerceSourceTierMode(params.sourceTierMode);
 
   const resultArrays: NormalizedSearchResult[] = [];
@@ -335,6 +572,8 @@ export function normalizeProviderPayload(params: {
       fallbackSnippet: answer?.fullContent,
       fallbackTruncated: answer?.truncated,
       maxSnippetLength,
+      urlOptions: params.urlOptions,
+      query: params.query,
     });
     resultArrays.push(...mapped.results);
     discardedArrays.push(...mapped.discardedResults);
@@ -350,6 +589,8 @@ export function normalizeProviderPayload(params: {
       fallbackSnippet: answer?.fullContent,
       fallbackTruncated: answer?.truncated,
       maxSnippetLength,
+      urlOptions: params.urlOptions,
+      query: params.query,
     });
     resultArrays.push(...mapped.results);
     discardedArrays.push(...mapped.discardedResults);
@@ -367,6 +608,8 @@ export function normalizeProviderPayload(params: {
       fallbackSnippet: answer?.fullContent,
       fallbackTruncated: answer?.truncated,
       maxSnippetLength,
+      urlOptions: params.urlOptions,
+      query: params.query,
     });
     resultArrays.push(...mapped.results);
     discardedArrays.push(...mapped.discardedResults);
@@ -382,6 +625,8 @@ export function normalizeProviderPayload(params: {
       fallbackSnippet: answer?.fullContent,
       fallbackTruncated: answer?.truncated,
       maxSnippetLength,
+      urlOptions: params.urlOptions,
+      query: params.query,
     });
     resultArrays.push(...mapped.results);
     discardedArrays.push(...mapped.discardedResults);
