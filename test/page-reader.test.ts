@@ -88,6 +88,11 @@ test("selectPassages ranks the answering passage above filler and needs two quer
   assert.deepEqual(selectPassages("only pasta here. and weather.", "docker healthcheck", 3, 300), []);
 });
 
+test("resolveReadPagesConfig lowercases custom skip domains and discards invalid entries", () => {
+  const cfg = resolveReadPagesConfig({ skipDomains: ["Docs.Example.org", "", null, 42, "example.com"] });
+  assert.deepEqual(cfg.skipDomains, ["docs.example.org", "example.com"]);
+});
+
 test("resolveReadPagesConfig is off by default and clamps values", () => {
   assert.equal(resolveReadPagesConfig(undefined).enabled, false);
   const cfg = resolveReadPagesConfig({ enabled: true, topK: 99, timeoutMs: 1, maxPassages: 0 });
