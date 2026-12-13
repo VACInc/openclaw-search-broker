@@ -1,0 +1,1 @@
+{"name":"search-routing","sources":["src/fallback.ts"],"test_cmd":"node --test --experimental-test-module-mocks --import tsx --test-name-pattern='pinned broker|fallback does not widen|recovery eligibility' test/search-fusion.test.ts","timeout_s":45,"language":"ts","exclude_lines":[],"baseline_score":0.8}

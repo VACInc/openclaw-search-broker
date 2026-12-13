@@ -2,7 +2,7 @@
   "id": "search-fusion",
   "name": "Search Fusion",
   "description": "Federated web search fusion for OpenClaw that reuses configured providers in parallel.",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "contracts": {
     "webSearchProviders": [
       "search-fusion"
@@ -22,6 +22,11 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "fallbackProviders": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Optional configured providers to try within the original deadline if all default providers fail. Explicit providers, modes and intents never widen."
+      },
       "defaultMode": {
         "type": "string",
         "description": "Optional default mode name to use when a request omits both providers and mode. Resolves against custom modes, or built-in starter modes when custom modes are absent."

@@ -1,3 +1,4 @@
+import { recoveryProviders } from "./fallback.js";
 import { getRuntimeConfigSnapshot } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { coerceSecretRef } from "openclaw/plugin-sdk/secret-input";
 import type {
@@ -2080,6 +2081,7 @@ async function runProvider(params: {
           execute: async (signal) =>
             await params.runtime.webSearch.search({
               config: params.config,
+              preferInputConfig: true,
               providerId: params.provider.id,
               args: providerArgs,
               signal,
@@ -2144,6 +2146,9 @@ async function runProvider(params: {
         params.signal.reason instanceof DeadlineExceededError ||
         Date.now() >= params.deadlineAt;
       lastError = deadlineExceeded ? "deadline exceeded" : asErrorMessage(error);
+      if (lastError === 'web_search provider "search-fusion" is selected, but its plugin is disabled or not loaded.') {
+        return failure(`Provider ${params.provider.id} is not registered in this Gateway runtime. Check plugin activation for the delegated provider.`);
+      }
       const retryStartedAt = Date.now();
       const retryTiming = resolveRetryTiming(
         retryPolicy,
@@ -2372,94 +2377,105 @@ export async function runSearchFusion(params: {
   );
   const providerCooldowns = new Map<string, ProviderCooldown>();
   const circuitBreaker = resolveCircuitBreaker(brokerConfig);
-  const healthCheckedAt = Date.now();
-  const openCircuits = new Map<string, ProviderHealth>();
-  if (circuitBreaker.enabled) {
-    for (const provider of selectedProviders) {
-      const health = openCircuitFor(provider.id, healthCheckedAt);
-      if (health) openCircuits.set(provider.id, health);
+  const runWave = async (wave: ResolvedProvider[]) => {
+    const healthCheckedAt = Date.now();
+    const openCircuits = new Map<string, ProviderHealth>();
+    if (circuitBreaker.enabled) {
+      for (const provider of wave) {
+        const health = openCircuitFor(provider.id, healthCheckedAt);
+        if (health) openCircuits.set(provider.id, health);
+      }
+      // Never skip the whole selection: when every provider is cooling off, probe them all.
+      if (openCircuits.size === wave.length) openCircuits.clear();
     }
-    // Never skip the whole selection: when every provider is cooling off, probe them all.
-    if (openCircuits.size === selectedProviders.length) openCircuits.clear();
-  }
 
-  const providerRunTasks = selectedProviders.map((provider) => {
-    const startedAt = Date.now();
-    const openHealth = openCircuits.get(provider.id);
-    if (openHealth) {
+    const providerRunTasks = wave.map((provider) => {
+      const startedAt = Date.now();
+      const openHealth = openCircuits.get(provider.id);
+      if (openHealth) {
+        return {
+          provider,
+          startedAt,
+          skipped: true,
+          promise: Promise.resolve(circuitOpenResult(provider, openHealth, startedAt)),
+        };
+      }
       return {
+        skipped: false,
         provider,
         startedAt,
-        skipped: true,
-        promise: Promise.resolve(circuitOpenResult(provider, openHealth, startedAt)),
-      };
-    }
-    return {
-      skipped: false,
-      provider,
-      startedAt,
-      promise: raceWithSignal(
-        resolveDelegatedRuntimeConfig({
-          provider,
-          runtimeProviders,
-          runtimeConfig,
-          sourceConfig,
-        }).then((providerConfig) =>
-          runProvider({
-            runtime: params.runtime,
-            config: providerConfig,
-            brokerConfig,
-            request: params.request,
+        promise: raceWithSignal(
+          resolveDelegatedRuntimeConfig({
             provider,
-            sourceTierMode,
-            maxSnippetLength,
-            urlOptions: dedupe.enabled ? dedupe : undefined,
-            maxAnswerLength,
-            signal: runController.signal,
-            deadlineAt,
-            cooldowns: providerCooldowns,
-            agentDir: params.agentDir,
-            runtimeMetadata: params.runtimeMetadata,
-          }),
-        ),
-        runController.signal,
-      ).catch((error) => {
-        const rejection: ProviderRunTaskRejection = {
-          error,
-          tookMs: Math.max(0, Date.now() - startedAt),
-        };
-        throw rejection;
-      }),
-    };
-  });
+            runtimeProviders,
+            runtimeConfig,
+            sourceConfig,
+          }).then((providerConfig) =>
+            runProvider({
+              runtime: params.runtime,
+              config: providerConfig,
+              brokerConfig,
+              request: params.request,
+              provider,
+              sourceTierMode,
+              maxSnippetLength,
+              urlOptions: dedupe.enabled ? dedupe : undefined,
+              maxAnswerLength,
+              signal: runController.signal,
+              deadlineAt,
+              cooldowns: providerCooldowns,
+              agentDir: params.agentDir,
+              runtimeMetadata: params.runtimeMetadata,
+            }),
+          ),
+          runController.signal,
+        ).catch((error) => {
+          const rejection: ProviderRunTaskRejection = {
+            error,
+            tookMs: Math.max(0, Date.now() - startedAt),
+          };
+          throw rejection;
+        }),
+      };
+    });
 
-  let settledProviderRuns: PromiseSettledResult<ProviderRunResult>[];
+    const settledProviderRuns = await Promise.allSettled(providerRunTasks.map(task => task.promise));
+    const providerRuns = settledProviderRuns.map((settled, index) => {
+      if (settled.status === "fulfilled") {
+        return settled.value;
+      }
+
+      const rejection = isProviderRunTaskRejection(settled.reason) ? settled.reason : undefined;
+      return asUnhandledProviderFailure({
+        provider: providerRunTasks[index].provider,
+        tookMs: rejection?.tookMs ?? Math.max(0, Date.now() - providerRunTasks[index].startedAt),
+        error: rejection?.error ?? settled.reason,
+      });
+    });
+
+    if (circuitBreaker.enabled && !params.signal?.aborted) {
+      const recordedAt = Date.now();
+      providerRuns.forEach((run, index) => {
+        if (!providerRunTasks[index].skipped) recordProviderOutcome(circuitBreaker, run, recordedAt);
+      });
+    }
+
+    return providerRuns;
+  };
+
+  let providerRuns: ProviderRunResult[];
   try {
-    settledProviderRuns = await Promise.allSettled(
-      providerRunTasks.map((task) => task.promise),
-    );
+    providerRuns = await runWave(selectedProviders);
+    if (!runController.signal.aborted && Date.now() < deadlineAt && providerRuns.every(run => !run.ok)) {
+      const recovery = recoveryProviders(params.request, brokerConfig, availableProviders, selectedProviders);
+      if (recovery.length) {
+        selectedProviders.push(...recovery);
+        providerRuns.push(...await runWave(recovery));
+      }
+    }
   } finally {
     clearTimeout(deadlineTimer);
     removeOuterRelay();
-  }
-  const providerRuns = settledProviderRuns.map((settled, index) => {
-    if (settled.status === "fulfilled") {
-      return settled.value;
-    }
-
-    const rejection = isProviderRunTaskRejection(settled.reason) ? settled.reason : undefined;
-    return asUnhandledProviderFailure({
-      provider: providerRunTasks[index].provider,
-      tookMs: rejection?.tookMs ?? Math.max(0, Date.now() - providerRunTasks[index].startedAt),
-      error: rejection?.error ?? settled.reason,
-    });
-  });
-
-  if (circuitBreaker.enabled && !params.signal?.aborted) {
-    const recordedAt = Date.now();
-    providerRuns.forEach((run, index) => {
-      if (!providerRunTasks[index].skipped) recordProviderOutcome(circuitBreaker, run, recordedAt);
-    });
   }
 
   const okRuns = providerRuns.filter((run) => run.ok);

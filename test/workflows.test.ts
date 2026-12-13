@@ -127,6 +127,7 @@ test("package-publish.yml: publish waits for tests, typecheck, inspector, and ta
   const jobs = readWorkflow("package-publish.yml").jobs ?? {};
   const publish = jobs.publish as Job & { needs?: string | string[] };
   assert.deepEqual([publish.needs].flat(), ["verify"]);
+  assert.equal((publish.permissions as Record<string, string>)?.actions, "read");
   const runs = (jobs.verify?.steps ?? []).map((step) => (step as { run?: string }).run ?? "");
   for (const command of ["pnpm install --frozen-lockfile", "pnpm test", "pnpm check", "pnpm run plugin:ci"]) {
     assert.ok(runs.includes(command), `verify job must run "${command}"`);

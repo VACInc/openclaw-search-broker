@@ -82,6 +82,7 @@ export type SearchFusionCircuitBreakerConfig = {
 };
 export type SearchFusionConfig = {
     defaultMode?: string;
+    fallbackProviders?: string[];
     modes?: SearchFusionModeMap;
     /**
      * Provider lists keyed by `SearchQueryIntent`.
@@ -400,6 +401,7 @@ export type SearchRuntime = {
             config?: unknown;
         }) => Promise<RuntimeWebSearchProvider[]>;
         search: (params: {
+            preferInputConfig?: boolean;
             config?: unknown;
             providerId?: string;
             args: Record<string, unknown>;

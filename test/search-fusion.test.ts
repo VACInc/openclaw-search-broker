@@ -4165,3 +4165,67 @@ test("runSearchFusion keeps whole answers under the answer cap while snippets ke
   assert.equal(wide.output.maxAnswerLength, 5000);
   assert.equal(wide.answers[0]?.fullContent, longAnswer);
 });
+
+test("a pinned broker preserves delegated config and recovers when both fast providers fail", async () => {
+  const calls: string[] = [];
+  const runtime = createRuntime({
+    providers: [{ id: "tavily", label: "Tavily", configured: true }],
+    search: async (params) => {
+      const id = params.providerId!;
+      calls.push(id);
+      if (id !== "tavily") {
+        throw new Error('web_search provider "search-fusion" is selected, but its plugin is disabled or not loaded.');
+      }
+      assert.equal((params as { preferInputConfig?: boolean }).preferInputConfig, true);
+      return { provider: id, result: { results: [{ title: "Found", url: "https://example.org/found" }] } };
+    },
+  });
+  const config = {
+    tools: { web: { search: { provider: "search-fusion" } } },
+    plugins: { entries: { brave: { enabled: true }, parallel: { enabled: true } } },
+  };
+  const pluginConfig = {
+    defaultMode: "fast", modes: { fast: ["brave", "parallel-free"] },
+    fallbackProviders: ["brave", "tavily", "tavily", "unknown", "search-fusion"],
+    retry: { maxAttempts: 1 },
+  };
+  const run = (request: { providers?: string[]; mode?: string }, overrides = {}) => runSearchFusion({
+    config, runtime, pluginConfig: { ...pluginConfig, ...overrides }, request: { query: "routing", ...request },
+  });
+  const result = await run({});
+  assert.deepEqual(result.providersSucceeded, ["tavily"]);
+  assert.deepEqual(result.providersQueried, ["brave", "parallel-free", "tavily"]);
+  assert.equal(result.count, 1);
+  assert.equal(result.providersFailed.length, 2);
+  assert.match(result.providersFailed[0].error, /brave.*not registered/i);
+  assert.equal(calls.filter(id => id === "tavily").length, 1);
+  for (const request of [{ providers: ["brave"] }, { mode: "fast" }]) {
+    assert.equal((await run(request)).count, 0);
+  }
+  assert.equal((await run({}, { excludeProviders: ["tavily"] })).count, 0);
+  assert.equal((await run({}, { fallbackProviders: undefined })).count, 0);
+  assert.equal(calls.filter(id => id === "tavily").length, 1);
+});
+
+test("fallback does not widen a successful, empty or partially failed search", async () => {
+  const runtime = createRuntime({ search: async ({ providerId }) => {
+    if (providerId === "brave") throw new Error("HTTP 503 upstream unavailable");
+    return { provider: providerId!, result: { results: [] } };
+  } });
+  const result = await runSearchFusion({
+    runtime, config: {}, request: { query: "no matches" },
+    pluginConfig: { defaultProviders: ["brave", "gemini"], fallbackProviders: ["tavily"], retry: { maxAttempts: 1 } },
+  });
+  assert.deepEqual(result.providersQueried, ["brave", "gemini"]);
+  assert.deepEqual(result.providersSucceeded, ["gemini"]);
+});
+
+test("recovery eligibility requires configured, fresh, explicitly allowed targets", async () => {
+  const { recoveryProviders } = await import("../src/fallback.js");
+  const pool = ["used", "blocked", "unconfigured", "ok", "other"].map(id => ({
+    id, label: id, configured: id !== "unconfigured", capabilities: [],
+  }));
+  const config = { fallbackProviders: ["used", "blocked", "unconfigured", " OK ", "ok"], excludeProviders: ["BLOCKED"] };
+  assert.deepEqual(recoveryProviders({ query: "q" }, config, pool, [pool[0]]), [pool[3]]);
+  assert.deepEqual(recoveryProviders({ query: "q", intent: "news" }, config, pool, []), []);
+});

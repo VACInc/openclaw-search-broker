@@ -551,3 +551,21 @@ Providers not in the registry return an empty capability set (treated as general
 - cost-aware routing modes
 - caching at the broker layer
 - optional fetch/expansion of top merged hits
+
+### Pinned Gateway providers and outage recovery
+
+With `tools.web.search.provider` pinned to `search-fusion`, some Gateway versions
+load only the selected search owner and plugins needed for other capabilities.
+An enabled catalog entry is not proof of runtime registration. Test each
+delegate with `search_fusion` and an explicit `providers` list. On OpenClaw
+2026.12.10, setting a bounded `plugins.entries.<pluginId>.hooks.timeoutMs`
+(e.g. 30000) also includes that enabled owner at startup. This is a version-specific
+workaround, not a search timeout; it does not require granting hook permissions.
+Use the plugin id (e.g. `parallel` for `parallel-free`).
+
+Set `fallbackProviders: ["tavily"]` in the Search Fusion plugin config to opt
+into a second wave when **every** default delegate fails. This can send your
+query to another service and incur usage charges. Only configured, non-excluded,
+not-yet-attempted providers are eligible. The original deadline still applies;
+primary failures stay visible. No extra providers are contacted for an explicit
+mode, intent, provider list, or a successful response with zero matches.
