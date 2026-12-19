@@ -93,6 +93,9 @@ export type SearchFusionCircuitBreakerConfig = {
 };
 
 export type SearchFusionConfig = {
+  selectionStrategy?: "all" | "round-robin";
+  providersPerQuery?: number;
+  anchorProviders?: string[];
   defaultMode?: string;
   fallbackProviders?: string[];
   modes?: SearchFusionModeMap;
@@ -466,6 +469,11 @@ export type FusionSearchPayload = {
   count: number;
   configuredProviders: string[];
   providersQueried: string[];
+  selection?: {
+    strategy: "all" | "round-robin";
+    selected: string[];
+    skipped: Array<{ provider: string; reason: "circuit-open" | "rotation" | "unconfigured" }>;
+  };
   providersSucceeded: string[];
   providersFailed: Array<{ provider: string; error: string }>;
   providerDetails: Array<{

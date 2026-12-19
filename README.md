@@ -154,6 +154,21 @@ Search Fusion remembers provider failures across calls (process-wide). A hard fa
 "circuitBreaker": { "enabled": true, "hardFailureThreshold": 1, "failureThreshold": 3, "cooldownMs": 300000, "maxCooldownMs": 3600000 }
 ```
 
+### Provider rotation (`selectionStrategy`)
+
+Off by default (`selectionStrategy: "all"`). Set `selectionStrategy: "round-robin"` to cap automatic and mode-based fan-out to `providersPerQuery` (default `2`) after normal routing, rotating deterministically across the remaining healthy configured providers in the routed pool so free quotas last longer across consecutive queries.
+
+- `anchorProviders`: optional list of healthy configured providers in the routed pool to include on every rotating call; the remaining `providersPerQuery - anchors` slots rotate round-robin. Configuring more active anchors than `providersPerQuery` throws an error.
+- Providers whose circuit breaker is currently open are skipped when filling rotating slots (if every configured provider in the pool is open, all remain eligible so the circuit breaker can probe them).
+- Explicit `providers` on a request bypass rotation.
+- Cursors are in memory per runtime (keyed by mode and ordered ring) and reset on reload. Full tool details include `payload.selection` (`strategy`, `selected`, `skipped`); `compactOutput` stays unchanged.
+
+```json
+"selectionStrategy": "round-robin",
+"providersPerQuery": 2,
+"anchorProviders": ["exa"]
+```
+
 ### Read top pages (`readPages`)
 
 Off by default. When enabled, after merging Search Fusion fetches the best merged results through OpenClaw's SSRF-guarded fetch (private and internal addresses are blocked), extracts the page text, and attaches up to `maxPassages` query-relevant passages to each result as `results[].passages`. The agent then gets the facts in one call instead of guessing from snippets. Every failure is per page: a page that times out, is blocked, is not HTML, or has no matching text keeps its provider snippet. `pageReads` in the payload records each attempt and each skipped candidate, with a `skipped` reason.

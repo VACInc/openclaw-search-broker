@@ -22,6 +22,22 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "selectionStrategy": {
+        "type": "string",
+        "enum": ["all", "round-robin"],
+        "description": "Default all. Round-robin caps automatic and mode-based fan-out after normal routing. Explicit providers bypass rotation."
+      },
+      "providersPerQuery": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "description": "Round-robin call budget per query including active anchorProviders (default 2)."
+      },
+      "anchorProviders": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Healthy, configured members of the routed pool kept on every rotating call."
+      },
       "fallbackProviders": {
         "type": "array",
         "items": { "type": "string" },
