@@ -156,7 +156,7 @@ Search Fusion remembers provider failures across calls (process-wide). A hard fa
 
 ### Provider rotation (`selectionStrategy`)
 
-Off by default (`selectionStrategy: "all"`). Set `selectionStrategy: "round-robin"` to cap automatic and mode-based fan-out to `providersPerQuery` (default `2`) after normal routing, rotating deterministically across the remaining healthy configured providers in the routed pool so free quotas last longer across consecutive queries.
+Off by default (`selectionStrategy: "all"`). Set `selectionStrategy: "round-robin"` to cap automatic and mode-based fan-out to `providersPerQuery` (default `2`): maximum distinct providers selected in the initial search wave, including active `anchorProviders` (retries and failure-recovery fallbacks may still run if the initial wave fails completely).
 
 - `anchorProviders`: optional list of healthy configured providers in the routed pool to include on every rotating call; the remaining `providersPerQuery - anchors` slots rotate round-robin. Configuring more active anchors than `providersPerQuery` throws an error.
 - Providers whose circuit breaker is currently open are skipped when filling rotating slots (if every configured provider in the pool is open, all remain eligible so the circuit breaker can probe them).

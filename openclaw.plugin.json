@@ -31,7 +31,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 50,
-        "description": "Round-robin call budget per query including active anchorProviders (default 2)."
+        "description": "Maximum distinct providers selected in the initial round-robin search wave including active anchorProviders (default 2; retries and failure-recovery fallbacks may still run if the initial wave fails completely)."
       },
       "anchorProviders": {
         "type": "array",
