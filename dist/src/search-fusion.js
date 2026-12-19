@@ -80,8 +80,12 @@ export function isHardProviderFailure(message) {
 // Process-wide on purpose: health must survive across tool calls so a dead
 // source is skipped instead of costing its timeout and retries on every search.
 const providerHealth = new Map();
+// Process-wide on purpose (matching providerHealth): survives across tool calls
+// even if a host wraps runtime objects per call; no queries or credentials retained.
+const rotationCursors = new Map();
 export function resetProviderHealthForTests() {
     providerHealth.clear();
+    rotationCursors.clear();
 }
 export function getProviderHealthSnapshot(nowMs = Date.now()) {
     return Object.fromEntries([...providerHealth.entries()].map(([providerId, health]) => [
@@ -1726,6 +1730,77 @@ function exposeRankingMeta(ranking, includeRaw) {
             dropped: [],
         };
 }
+function applySelectionStrategy(pool, request, config, circuitBreaker) {
+    const rotating = config.selectionStrategy === "round-robin" &&
+        !request.providers?.some((id) => id.trim().length > 0);
+    if (!rotating) {
+        return {
+            selectedProviders: pool,
+            selection: {
+                strategy: "all",
+                selected: pool.map((provider) => provider.id),
+                skipped: [],
+            },
+        };
+    }
+    const nowMs = Date.now();
+    const configuredPool = pool.filter((provider) => provider.configured);
+    // If nothing in the routed pool is configured, keep the pool intact so the
+    // existing failure and fallback-recovery path can still run.
+    if (configuredPool.length === 0) {
+        return {
+            selectedProviders: [...pool],
+            selection: {
+                strategy: "round-robin",
+                selected: pool.map((provider) => provider.id),
+                skipped: [],
+            },
+        };
+    }
+    const openIds = new Set();
+    if (circuitBreaker.enabled) {
+        for (const provider of configuredPool) {
+            if (openCircuitFor(provider.id, nowMs))
+                openIds.add(provider.id);
+        }
+        // Match the circuit breaker's probe rule: never skip every configured provider.
+        if (configuredPool.length > 0 && openIds.size === configuredPool.length) {
+            openIds.clear();
+        }
+    }
+    const ready = (provider) => provider.configured && !openIds.has(provider.id);
+    const cap = clamp(Math.trunc(config.providersPerQuery ?? 2), 1, 50);
+    const anchors = new Set((config.anchorProviders ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean));
+    const selectedProviders = pool.filter((provider) => anchors.has(provider.id) && ready(provider));
+    if (selectedProviders.length > cap) {
+        throw new Error("More active anchorProviders than providersPerQuery");
+    }
+    const ring = pool.filter((provider) => !anchors.has(provider.id));
+    if (ring.length > 0 && selectedProviders.length < cap) {
+        const mode = request.mode?.trim() || config.defaultMode?.trim() || "";
+        const key = JSON.stringify([mode.toLowerCase(), ring.map((provider) => provider.id)]);
+        let next = (rotationCursors.get(key) ?? 0) % ring.length;
+        for (let i = 0; i < ring.length && selectedProviders.length < cap; i++) {
+            const candidate = ring[next];
+            next = (next + 1) % ring.length;
+            if (ready(candidate))
+                selectedProviders.push(candidate);
+        }
+        rotationCursors.set(key, next);
+    }
+    const selectedIds = new Set(selectedProviders.map((provider) => provider.id));
+    const selection = {
+        strategy: "round-robin",
+        selected: selectedProviders.map((provider) => provider.id),
+        skipped: pool
+            .filter((provider) => !selectedIds.has(provider.id))
+            .map((provider) => ({
+            provider: provider.id,
+            reason: !provider.configured ? "unconfigured" : openIds.has(provider.id) ? "circuit-open" : "rotation",
+        })),
+    };
+    return { selectedProviders, selection };
+}
 export async function runSearchFusion(params) {
     const start = Date.now();
     const brokerConfig = asConfig(params.pluginConfig);
@@ -1749,13 +1824,15 @@ export async function runSearchFusion(params) {
         catalogConfig: runtimeConfig,
         selfId: SEARCH_FUSION_PROVIDER_ID,
     });
-    const selectedProviders = resolveSelectedProviders({
+    const routedPool = resolveSelectedProviders({
         availableProviders,
         requestMode: params.request.mode,
         requestProviders: params.request.providers,
         requestIntent: params.request.intent,
         config: brokerConfig,
     });
+    const circuitBreaker = resolveCircuitBreaker(brokerConfig);
+    const { selectedProviders, selection } = applySelectionStrategy(routedPool, params.request, brokerConfig, circuitBreaker);
     if (selectedProviders.length === 0) {
         return {
             query: params.request.query,
@@ -1766,6 +1843,7 @@ export async function runSearchFusion(params) {
                 .filter((provider) => provider.configured)
                 .map((provider) => provider.id),
             providersQueried: [],
+            selection,
             providersSucceeded: [],
             providersFailed: [],
             providerDetails: [],
@@ -1791,7 +1869,6 @@ export async function runSearchFusion(params) {
     const removeOuterRelay = relayAbort(params.signal, runController);
     const deadlineTimer = setTimeout(() => runController.abort(new DeadlineExceededError()), Math.max(0, deadlineAt - Date.now()));
     const providerCooldowns = new Map();
-    const circuitBreaker = resolveCircuitBreaker(brokerConfig);
     const runWave = async (wave) => {
         const healthCheckedAt = Date.now();
         const openCircuits = new Map();
@@ -1876,7 +1953,10 @@ export async function runSearchFusion(params) {
         if (!runController.signal.aborted && Date.now() < deadlineAt && providerRuns.every(run => !run.ok)) {
             const recovery = recoveryProviders(params.request, brokerConfig, availableProviders, selectedProviders);
             if (recovery.length) {
+                const recoveredIds = new Set(recovery.map((provider) => provider.id));
                 selectedProviders.push(...recovery);
+                selection.selected.push(...recovery.map((provider) => provider.id));
+                selection.skipped = selection.skipped.filter((entry) => !recoveredIds.has(entry.provider));
                 providerRuns.push(...await runWave(recovery));
             }
         }
@@ -1922,6 +2002,7 @@ export async function runSearchFusion(params) {
         count: mergedResults.length,
         configuredProviders: availableProviders.filter((provider) => provider.configured).map((provider) => provider.id),
         providersQueried: selectedProviders.map((provider) => provider.id),
+        selection,
         providersSucceeded: providerRuns.filter((run) => run.ok).map((run) => run.providerId),
         providersFailed: providerRuns
             .filter((run) => !run.ok && run.error)
